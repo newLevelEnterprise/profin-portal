@@ -235,6 +235,31 @@ function cvCleanBankDescription(text) {
   return [name, cnpj].filter(Boolean).join(" · ");
 }
 
+function cvFormatDocument(value) {
+  const d = String(value ?? "").replace(/\D/g, "");
+  if (d.length === 14) return `CNPJ ${d.slice(0, 2)}.${d.slice(2, 5)}.${d.slice(5, 8)}/${d.slice(8, 12)}-${d.slice(12)}`;
+  if (d.length === 11) return `CPF ${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6, 9)}-${d.slice(9)}`;
+  return "";
+}
+
+function cvNamesByDocument(transactions, isPayroll) {
+  const names = new Map();
+  for (const t of transactions) {
+    if (isPayroll(t)) continue;
+    const digits = String(t.counterparty_document ?? "").replace(/\D/g, "");
+    const name = String(t.counterparty_name ?? "").replace(/\s+/g, " ").trim();
+    if ((digits.length === 11 || digits.length === 14) && name && !names.has(digits)) names.set(digits, name);
+  }
+  return names;
+}
+
+function cvTransactionParty(t, { isPayroll, nameByDocument }) {
+  if (isPayroll) return "";
+  const digits = String(t.counterparty_document ?? "").replace(/\D/g, "");
+  const name = String(t.counterparty_name ?? "").replace(/\s+/g, " ").trim() || nameByDocument?.get(digits) || "";
+  return [name, cvFormatDocument(digits)].filter(Boolean).join(" · ");
+}
+
 function cvCounterpartyGroups(transactions, { side, amountOf, nameOf, isPayroll, titlesOf }) {
   const groups = new Map();
   let grandTotal = 0;
@@ -298,6 +323,10 @@ function cvCounterpartyGroups(transactions, { side, amountOf, nameOf, isPayroll,
     total: grandTotal,
     top3Share: grandTotal > 0 ? top3 / grandTotal : 0,
   };
+}
+
+function cvIsPayroll(t) {
+  return ofIsSensitivePayrollTransaction(t) || CV_PAYROLL_DESCRIPTION.test(t.description || "");
 }
 
 // ── Dados ──────────────────────────────────────────────────────────────────
@@ -514,6 +543,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
     series,
     titlesByTx,
     bankByAccount: ofBuildBankNameByAccountId(data.accounts, data.pluggyItemsById),
+    nameByDocument: cvNamesByDocument(data.transactions, cvIsPayroll),
   };
 
   cvRenderChart();
@@ -795,10 +825,11 @@ function cvTxListHtml(entries, { showPartial = false, sign = 1 } = {}) {
         const bank = _cvState.bankByAccount.get(ofGetTransactionAccountId(t)) || "";
         // Na contraparte o valor vem sem sinal (pode ser a parte de um lote).
         const value = amount == null ? ofEffectiveAmount(t) : sign * amount;
+        const party = cvTransactionParty(t, { isPayroll: cvIsPayroll(t), nameByDocument: _cvState.nameByDocument });
         return `
           <div class="cv-tx-row">
             <span class="cv-dim">${ofFormatDate(t.date)}</span>
-            <span class="cv-desc">${ofEscapeHtml(cvMaskCpf(t.description))}${showPartial && partial
+            <span class="cv-desc">${party ? `<span class="cv-party">${ofEscapeHtml(party)}</span>` : ""}<span class="${party ? "cs" : ""}">${ofEscapeHtml(cvMaskCpf(t.description))}</span>${showPartial && partial
               ? ` <span class="cs">(parte do lote de ${cvMoney(Math.abs(ofEffectiveAmount(t)))})</span>`
               : ""}</span>
             <span class="cv-dim">${ofEscapeHtml(bank)}</span>
@@ -861,7 +892,7 @@ function cvRenderCounterparties(transactionsArg) {
   const options = {
     amountOf: ofEffectiveAmount,
     nameOf: (t) => t.counterparty_name || cvCleanBankDescription(t.description),
-    isPayroll: (t) => ofIsSensitivePayrollTransaction(t) || CV_PAYROLL_DESCRIPTION.test(t.description || ""),
+    isPayroll: cvIsPayroll,
     titlesOf: (t) => _cvState.titlesByTx.get(t.id),
   };
 
