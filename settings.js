@@ -2135,12 +2135,28 @@ function renderClusterRules() {
   });
 }
 
+// O Supabase devolve no máximo 1000 linhas por resposta e o DE/PARA passa
+// disso. Sem paginar, a lista esconde regras e a importação não as enxerga,
+// criando uma segunda regra para o mesmo documento.
+async function fetchAllClusterRules(orgId, columns) {
+  const page = 1000;
+  const rows = [];
+  for (let from = 0; ; from += page) {
+    const { data, error } = await supabaseClient
+      .from("transaction_cluster_rules")
+      .select(columns)
+      .eq("org_id", orgId)
+      .order("supplier_name")
+      .order("id")
+      .range(from, from + page - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+    if (!data || data.length < page) return { data: rows, error: null };
+  }
+}
+
 async function loadClusterRules(session) {
-  const { data, error } = await supabaseClient
-    .from("transaction_cluster_rules")
-    .select("*")
-    .eq("org_id", session.orgId)
-    .order("supplier_name");
+  const { data, error } = await fetchAllClusterRules(session.orgId, "*");
   if (!error) _clusterRules = data || [];
   renderClusterRules();
 }
@@ -2396,10 +2412,7 @@ async function importClusterFile(session, file) {
 
     // Só as regras desta organização. A importação não reclassifica lançamento.
     statusEl.textContent = "Conferindo o DE/PARA desta organização…";
-    const { data: existing, error: existingErr } = await supabaseClient
-      .from("transaction_cluster_rules")
-      .select("id, supplier_name, cnpj, cluster_label")
-      .eq("org_id", session.orgId);
+    const { data: existing, error: existingErr } = await fetchAllClusterRules(session.orgId, "id, supplier_name, cnpj, cluster_label");
     if (existingErr) throw new Error("Erro ao ler o DE/PARA: " + existingErr.message);
 
     const plan = planClusterImport(parsed.entries, existing || []);

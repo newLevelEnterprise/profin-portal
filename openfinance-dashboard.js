@@ -5252,12 +5252,30 @@ let _ofClusterCategories = null;
 let _ofSupplierRules = null;
 let _ofEditingTx = null;
 
+// O Supabase devolve no máximo 1000 linhas por resposta e o DE/PARA passa disso.
+async function ofLoadAllSupplierRules(orgId) {
+  const page = 1000;
+  const rows = [];
+  for (let from = 0; ; from += page) {
+    const { data, error } = await supabaseClient
+      .from("transaction_cluster_rules")
+      .select("id, supplier_name, cnpj, cluster_category_id, cluster_label")
+      .eq("org_id", orgId)
+      .order("supplier_name")
+      .order("id")
+      .range(from, from + page - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+    if (!data || data.length < page) return { data: rows, error: null };
+  }
+}
+
 async function ofLoadClassificationCategories(orgId) {
   if (_ofNatureCategories && _ofClusterCategories && _ofSupplierRules) return;
   const [{ data: natureRows }, { data: clusterRows }, { data: ruleRows }] = await Promise.all([
     supabaseClient.from("nature_position_categories").select("id, name, code").eq("org_id", orgId).order("sort_order"),
     supabaseClient.from("cluster_categories").select("id, name, code, parent_cluster_id").eq("org_id", orgId).order("sort_order"),
-    supabaseClient.from("transaction_cluster_rules").select("id, supplier_name, cnpj, cluster_category_id, cluster_label").eq("org_id", orgId).order("supplier_name"),
+    ofLoadAllSupplierRules(orgId),
   ]);
   _ofNatureCategories = natureRows || [];
   _ofClusterCategories = clusterRows || [];
