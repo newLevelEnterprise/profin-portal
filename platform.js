@@ -65,15 +65,22 @@ async function requireAdminSession() {
 const NAV_ITEMS = [
   { href: "dashboard.html",   label: "Visão Financeira Gerencial", match: "dashboard.html",   permission: "dashboard",
     hint: "Saldo, entradas e saídas consolidadas das suas contas conectadas." },
-  { href: "resultados.html",  label: "Resultados Financeiros",     match: "resultados.html",  permission: "resultados",
+  // Fora do menu para todo perfil. A página, a permissão e os arquivos
+  // continuam: isto é visibilidade, não exclusão de dado.
+  { href: "resultados.html",  label: "Resultados Financeiros",     match: "resultados.html",  permission: "resultados", hidden: true,
     hint: "DRE, Balanço e Fluxo de Caixa apurados e projetados pela IA." },
-  { href: "documents.html",   label: "Documentos",                 match: "documents.html",   permission: "documentos",
+  { href: "documents.html",   label: "Documentos",                 match: "documents.html",   permission: "documentos", hidden: true,
     hint: "Envie balancetes para a IA extrair e classificar automaticamente." },
   { href: "knowledge.html",   label: "Tutorial",    match: "knowledge.html",   permission: "conhecimento",
     hint: "Conteúdos rápidos para entender melhor seus indicadores financeiros." },
   { href: "logs.html",        label: "Logs",                       match: "logs.html",        adminOnly: true,
     hint: "Histórico de execuções de IA e consumo de tokens da organização." },
 ];
+
+function isHiddenNavPage(page) {
+  const name = String(page || "").split("?")[0].split("/").pop();
+  return NAV_ITEMS.some((item) => item.hidden && item.match === name);
+}
 
 function renderAppShell(activePage, session) {
   const envEl = document.getElementById("appTopbarEnv");
@@ -89,11 +96,12 @@ function renderAppShell(activePage, session) {
 
   const navRoot = document.getElementById("sidebarNav");
   if (navRoot) {
-    const visibleItems = session
+    const visibleItems = (session
       ? NAV_ITEMS.filter((item) =>
           item.adminOnly ? session.isProFixAdmin : session.permissions.includes(item.permission)
         )
-      : NAV_ITEMS;
+      : NAV_ITEMS
+    ).filter((item) => !item.hidden);
     navRoot.innerHTML = `
       <nav class="sidebar-links">
         ${visibleItems

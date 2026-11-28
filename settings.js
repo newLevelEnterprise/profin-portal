@@ -2166,29 +2166,215 @@ async function deleteClusterRule(id, name) {
   renderClusterRules();
 }
 
-// Best-effort header detection so an import works even if the spreadsheet's
-// exact column order/labels differ slightly from the reference file. The
-// cluster driver is the client's own account code column ("Histórico", e.g.
-// "005031-ALUGUEIS") — that's the granular list clusterization assigns to,
-// not the broader "Conta" rollup, which we don't use here.
+// Espelha src/domain/cluster-import.js, que é onde a leitura do DE/PARA tem
+// teste. As funções abaixo precisam continuar com o mesmo corpo.
+function clusterCellText(value) {
+  if (value == null) return "";
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(Math.abs(value)));
+  return String(value).replace(/\s+/g, " ").trim();
+}
+
+function normalizeClusterDocument(value) {
+  const raw = clusterCellText(value);
+  if (!raw) return null;
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length !== 11 && digits.length !== 14) return null;
+  if (/^0+$/.test(digits)) return null;
+  return digits;
+}
+
+function clusterClassificationKey(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function detectClusterColumns(headerRow) {
-  const norm = (v) => String(v ?? "").toLowerCase();
-  const cols = { supplier: -1, cnpj: -1, cluster: -1 };
-  headerRow.forEach((cell, idx) => {
-    const h = norm(cell);
-    if (cols.supplier === -1 && (h.includes("fornecedor") || h.includes("cliente"))) cols.supplier = idx;
-    else if (cols.cnpj === -1 && h.includes("cnpj")) cols.cnpj = idx;
-    else if (cols.cluster === -1 && h.includes("hist")) cols.cluster = idx;
+  /** @param {unknown} value */
+  const norm = (value) => clusterCellText(value)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const headers = (headerRow || []).map((cell) => norm(cell));
+  const cols = { supplier: -1, document: -1, classification: -1 };
+  headers.forEach((header, idx) => {
+    if (!header) return;
+    if (cols.supplier === -1 && (header.includes("fornecedor") || header.includes("cliente"))) cols.supplier = idx;
+    if (cols.document === -1 && (header.includes("cnpj") || header.includes("cpf"))) cols.document = idx;
   });
-  if (cols.cluster === -1) {
-    // Fall back to a "conta"/"cluster"/"categoria" header if the sheet has
-    // no Histórico column at all.
-    headerRow.forEach((cell, idx) => {
-      const h = norm(cell);
-      if (cols.cluster === -1 && (h.includes("conta") || h.includes("cluster") || h.includes("categoria"))) cols.cluster = idx;
+  headers.forEach((header, idx) => {
+    if (cols.classification === -1 && header.includes("natureza")) cols.classification = idx;
+  });
+  if (cols.classification === -1) {
+    headers.forEach((header, idx) => {
+      if (cols.classification === -1 && header.includes("histor")) cols.classification = idx;
+    });
+  }
+  if (cols.classification === -1) {
+    headers.forEach((header, idx) => {
+      if (cols.classification === -1 && (header.includes("conta") || header.includes("cluster") || header.includes("categoria"))) {
+        cols.classification = idx;
+      }
     });
   }
   return cols;
+}
+
+function parseClusterSheet(rows) {
+  const sheet = Array.isArray(rows) ? rows : [];
+  let headerIdx = -1;
+  let cols = null;
+  for (let i = 0; i < Math.min(sheet.length, 20); i += 1) {
+    const detected = detectClusterColumns(sheet[i] || []);
+    if (detected.supplier !== -1 && detected.document !== -1 && detected.classification !== -1) {
+      headerIdx = i;
+      cols = detected;
+      break;
+    }
+  }
+  if (!cols) {
+    return {
+      ok: false,
+      error: "Não foi possível identificar as colunas Cliente/Fornecedor, CNPJ/CPF e Natureza despesa.",
+      entries: [],
+      invalid: [],
+    };
+  }
+
+  const entries = [];
+  const invalid = [];
+  for (let i = headerIdx + 1; i < sheet.length; i += 1) {
+    const row = sheet[i] || [];
+    const supplier = clusterCellText(row[cols.supplier]);
+    const classification = clusterCellText(row[cols.classification]);
+    const documentText = clusterCellText(row[cols.document]);
+    if (!supplier && !classification && !documentText) continue;
+    const line = i + 1;
+    if (!supplier || !classification) {
+      invalid.push({ line, document: documentText || null, reason: "Informe fornecedor e classificação." });
+      continue;
+    }
+    const document = normalizeClusterDocument(row[cols.document]);
+    if (!document) {
+      invalid.push({
+        line,
+        document: documentText || null,
+        reason: "CPF/CNPJ ausente ou com quantidade de dígitos diferente de 11 ou 14.",
+      });
+      continue;
+    }
+    entries.push({ line, supplier, document, classification });
+  }
+  return { ok: true, error: null, entries, invalid };
+}
+
+function planClusterImport(entries, existingRules) {
+  /** @type {Map<string, { document: string, lines: number[], suppliers: string[], labels: { key: string, label: string }[] }>} */
+  const byDocument = new Map();
+  for (const entry of entries) {
+    const group = byDocument.get(entry.document) || { document: entry.document, lines: [], suppliers: [], labels: [] };
+    group.lines.push(entry.line);
+    group.suppliers.push(entry.supplier);
+    const key = clusterClassificationKey(entry.classification);
+    if (key && !group.labels.some((item) => item.key === key)) {
+      group.labels.push({ key, label: entry.classification.trim() });
+    }
+    byDocument.set(entry.document, group);
+  }
+
+  /** @type {Map<string, ClusterRuleRef[]>} */
+  const rulesByDocument = new Map();
+  for (const rule of existingRules || []) {
+    const document = normalizeClusterDocument(rule.cnpj);
+    if (!document) continue;
+    const list = rulesByDocument.get(document) || [];
+    list.push(rule);
+    rulesByDocument.set(document, list);
+  }
+
+  const inserts = [];
+  const updates = [];
+  const unchanged = [];
+  const conflicts = [];
+
+  for (const group of byDocument.values()) {
+    const sheetLabels = group.labels;
+    if (sheetLabels.length !== 1) {
+      conflicts.push({
+        document: group.document,
+        lines: group.lines,
+        classifications: sheetLabels.map((item) => item.label),
+        reason: "O mesmo documento aparece com classificações diferentes na planilha.",
+      });
+      continue;
+    }
+    const chosen = sheetLabels[0];
+    const supplier = group.suppliers[0] || "";
+    if (!chosen || !supplier) continue;
+    const current = rulesByDocument.get(group.document) || [];
+    /** @type {{ key: string, label: string }[]} */
+    const distinct = [];
+    for (const rule of current) {
+      const key = clusterClassificationKey(rule.cluster_label || "");
+      if (!key || distinct.some((item) => item.key === key)) continue;
+      distinct.push({ key, label: rule.cluster_label || "" });
+    }
+    if (distinct.length > 1) {
+      conflicts.push({
+        document: group.document,
+        lines: group.lines,
+        classifications: distinct.map((item) => item.label),
+        reason: "O cadastro já tem mais de uma classificação para este documento. Nada foi substituído.",
+      });
+      continue;
+    }
+    if (current.length === 0) {
+      inserts.push({ supplier_name: supplier, cnpj: group.document, cluster_label: chosen.label });
+      continue;
+    }
+    const stored = distinct[0];
+    if (stored && stored.key === chosen.key) {
+      unchanged.push({ document: group.document, cluster_label: chosen.label });
+      continue;
+    }
+    for (const rule of current) {
+      updates.push({
+        id: rule.id,
+        supplier_name: supplier,
+        cnpj: group.document,
+        cluster_label: chosen.label,
+      });
+    }
+  }
+
+  return { inserts, updates, unchanged, conflicts };
+}
+
+function formatClusterDocument(digits) {
+  if (digits.length === 11) return digits.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, "$1.$2.$3-$4");
+  if (digits.length === 14) return digits.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/, "$1.$2.$3/$4-$5");
+  return digits;
+}
+
+function describeClusterImport(plan, invalid) {
+  const updatedDocs = new Set(plan.updates.map((item) => item.cnpj));
+  const parts = [
+    `Importação concluída: ${plan.inserts.length} regra(s) nova(s), ${updatedDocs.size} classificação(ões) atualizada(s), ${plan.unchanged.length} já cadastrada(s) com a mesma classificação.`,
+  ];
+  if (invalid.length) {
+    const sample = invalid.slice(0, 8).map((item) => `linha ${item.line} (${item.document || "sem documento"})`).join("; ");
+    const extra = invalid.length > 8 ? ` e mais ${invalid.length - 8}` : "";
+    parts.push(`Documentos inválidos, não importados (${invalid.length}): ${sample}${extra}.`);
+  }
+  if (plan.conflicts.length) {
+    const sample = plan.conflicts.slice(0, 8).map((item) => `${formatClusterDocument(item.document)}: ${item.classifications.join(" / ")}`).join("; ");
+    const extra = plan.conflicts.length > 8 ? ` e mais ${plan.conflicts.length - 8}` : "";
+    parts.push(`Conflitos, nenhuma classificação foi substituída (${plan.conflicts.length}): ${sample}${extra}.`);
+  }
+  return parts.join(" ");
 }
 
 async function importClusterFile(session, file) {
@@ -2202,62 +2388,52 @@ async function importClusterFile(session, file) {
     const ws = wb.Sheets[wb.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
 
-    let headerIdx = -1;
-    let cols = null;
-    for (let i = 0; i < Math.min(rows.length, 20); i++) {
-      const detected = detectClusterColumns(rows[i] || []);
-      if (detected.supplier !== -1 && detected.cluster !== -1) {
-        headerIdx = i;
-        cols = detected;
-        break;
-      }
+    const parsed = parseClusterSheet(rows);
+    if (!parsed.ok) throw new Error(parsed.error);
+    if (!parsed.entries.length && !parsed.invalid.length) {
+      throw new Error("Nenhuma linha válida encontrada na planilha.");
     }
-    if (!cols) throw new Error("Não foi possível identificar as colunas de fornecedor/cluster na planilha.");
 
-    const parsed = [];
-    for (let i = headerIdx + 1; i < rows.length; i++) {
-      const row = rows[i];
-      if (!row) continue;
-      const supplier_name = row[cols.supplier] != null ? String(row[cols.supplier]).trim() : "";
-      const cluster_label = cols.cluster !== -1 && row[cols.cluster] != null ? String(row[cols.cluster]).trim() : "";
-      if (!supplier_name || !cluster_label) continue;
-      parsed.push({
-        supplier_name,
-        cnpj: cols.cnpj !== -1 && row[cols.cnpj] != null ? String(row[cols.cnpj]).trim() : null,
-        cluster_label,
-      });
-    }
-    if (!parsed.length) throw new Error("Nenhuma linha válida encontrada na planilha.");
+    // Só as regras desta organização. A importação não reclassifica lançamento.
+    statusEl.textContent = "Conferindo o DE/PARA desta organização…";
+    const { data: existing, error: existingErr } = await supabaseClient
+      .from("transaction_cluster_rules")
+      .select("id, supplier_name, cnpj, cluster_label")
+      .eq("org_id", session.orgId);
+    if (existingErr) throw new Error("Erro ao ler o DE/PARA: " + existingErr.message);
 
-    statusEl.textContent = `${parsed.length} linha(s) encontrada(s). Criando categorias e importando regras…`;
-
+    const plan = planClusterImport(parsed.entries, existing || []);
     if (!_clusterCategories.length) await loadOrSeedClusterCategories(session);
 
-    // Auto-create any cluster label not yet a configured cluster category.
-    const existingNames = new Set(_clusterCategories.map((c) => c.name));
-    const newCategoryNames = [...new Set(parsed.map((p) => p.cluster_label))].filter((n) => !existingNames.has(n));
-    if (newCategoryNames.length) {
-      const maxOrder = _clusterCategories.reduce((m, c) => Math.max(m, c.sort_order || 0), 0);
-      const toInsert = newCategoryNames.map((name, idx) => ({
+    const labelsToEnsure = [...new Set([
+      ...plan.inserts.map((item) => item.cluster_label),
+      ...plan.updates.map((item) => item.cluster_label),
+    ])];
+    const categoryByKey = new Map(_clusterCategories.map((category) => [clusterClassificationKey(category.name), category]));
+    const missingNames = labelsToEnsure.filter((label) => !categoryByKey.has(clusterClassificationKey(label)));
+    if (missingNames.length) {
+      const maxOrder = _clusterCategories.reduce((max, category) => Math.max(max, category.sort_order || 0), 0);
+      const toInsert = missingNames.map((name, idx) => ({
         org_id: session.orgId, name, sort_order: maxOrder + idx + 1,
       }));
       const { data: inserted, error: catErr } = await supabaseClient
         .from("cluster_categories").insert(toInsert).select("*");
       if (catErr) throw new Error("Erro ao criar categorias: " + catErr.message);
       _clusterCategories.push(...(inserted || []));
+      for (const category of inserted || []) categoryByKey.set(clusterClassificationKey(category.name), category);
     }
-    const categoryIdByName = new Map(_clusterCategories.map((c) => [c.name, c.id]));
 
-    const toInsertRules = parsed.map((p) => ({
-      org_id: session.orgId,
-      supplier_name: p.supplier_name,
-      cnpj: p.cnpj,
-      cluster_label: p.cluster_label,
-      cluster_category_id: categoryIdByName.get(p.cluster_label) || null,
-    }));
+    const canonicalLabel = (label) => categoryByKey.get(clusterClassificationKey(label))?.name || label;
+    const categoryId = (label) => categoryByKey.get(clusterClassificationKey(label))?.id || null;
 
-    // Insert in chunks to stay well under request size limits.
     const CHUNK = 500;
+    const toInsertRules = plan.inserts.map((item) => ({
+      org_id: session.orgId,
+      supplier_name: item.supplier_name,
+      cnpj: item.cnpj,
+      cluster_label: canonicalLabel(item.cluster_label),
+      cluster_category_id: categoryId(item.cluster_label),
+    }));
     for (let i = 0; i < toInsertRules.length; i += CHUNK) {
       const { error: insErr } = await supabaseClient
         .from("transaction_cluster_rules")
@@ -2265,17 +2441,31 @@ async function importClusterFile(session, file) {
       if (insErr) throw new Error("Erro ao importar regras: " + insErr.message);
     }
 
+    for (const item of plan.updates) {
+      const { error: updErr } = await supabaseClient
+        .from("transaction_cluster_rules")
+        .update({
+          supplier_name: item.supplier_name,
+          cnpj: item.cnpj,
+          cluster_label: canonicalLabel(item.cluster_label),
+          cluster_category_id: categoryId(item.cluster_label),
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", item.id)
+        .eq("org_id", session.orgId);
+      if (updErr) throw new Error("Erro ao atualizar regra: " + updErr.message);
+    }
+
     populateClusterCategoryOptions();
     await loadClusterRules(session);
-    statusEl.textContent = `Importação concluída: ${parsed.length} regra(s) adicionada(s)${newCategoryNames.length ? `, ${newCategoryNames.length} categoria(s) nova(s) criada(s)` : ""}.`;
+    statusEl.textContent = describeClusterImport(plan, parsed.invalid);
   } catch (err) {
     statusEl.textContent = "Erro na importação: " + (err.message || String(err));
   }
 }
 
-// Column names match what importClusterFile's detectClusterColumns already
-// recognizes ("fornecedor/cliente", "cnpj", "cluster"), so a file exported
-// here re-imports cleanly without needing the Histórico-specific headers.
+// Fornecedor/Cliente, CNPJ/CPF e Cluster são reconhecidos por detectClusterColumns,
+// então o arquivo exportado aqui volta a importar.
 function exportClusterRulesToExcel() {
   const rows = _clusterRules.map((r) => ({
     "Fornecedor/Cliente": r.supplier_name,

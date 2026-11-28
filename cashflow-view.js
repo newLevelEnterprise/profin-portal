@@ -393,6 +393,8 @@ async function cvSetupTab(session) {
   }
 
   tab.hidden = false;
+  const nav = tab.closest(".tabnav");
+  if (nav) nav.hidden = false;
 
   document.getElementById("cvGranularity")?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-g]");
@@ -804,7 +806,7 @@ function cvTxListHtml(entries, { showPartial = false, sign = 1 } = {}) {
           </div>`;
       }).join("")}
       ${entries.length > shown.length
-        ? `<div class="cs cv-more-note">Mostrando os ${shown.length} maiores de ${entries.length} lançamentos. A lista completa está na aba Open Finance.</div>`
+        ? `<div class="cs cv-more-note">Mostrando os ${shown.length} maiores de ${entries.length} lançamentos.</div>`
         : ""}
     </div>`;
 }

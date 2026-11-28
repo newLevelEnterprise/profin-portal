@@ -88,14 +88,10 @@ function ofClassValue(value) {
 // The selected period used to live in two <input type="date"> fields, which
 // made the DOM its source of truth. The free-date pickers are gone — the
 // filter is preset ranges only now — so the range lives here instead.
-// Seeded with the current month so any paint that runs before
-// ofSetupDateFilters still has a valid window rather than an unfiltered one.
-const _ofDefaultRange = (() => {
-  const today = new Date();
-  const first = new Date(today.getFullYear(), today.getMonth(), 1);
-  const last = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-  return { from: ofToDateInputValue(first), to: ofToDateInputValue(last) };
-})();
+// Seeded with "Este mês" (dia 1 até hoje) so any paint that runs before
+// ofSetupDateFilters still has a valid window. Ending on the last calendar
+// day counted days that had not happened yet.
+const _ofDefaultRange = ofQuickRangeBounds("mes", ofToDateInputValue(new Date()));
 let _ofDateRange = { ..._ofDefaultRange };
 
 function ofGetDateRange() {
@@ -246,8 +242,36 @@ function ofFormatBucketLabel(key, granularity) {
   return granularity === "week" ? ofFormatWeekLabel(key) : ofFormatMonthLabel(key);
 }
 
-function ofApplyQuickRange(range) {
-  const today = new Date();
+// Espelha quickRangeBounds de src/domain/quick-range.js. O corpo é o mesmo
+// de propósito: o teste de paridade compara os dois, e a tela não importa
+// módulo. "Esta semana" e "Este mês" terminam hoje.
+function ofQuickRangeBounds(range, todayIso) {
+  const [year, month, day] = String(todayIso || "").split("-").map(Number);
+  if (!year || !month || !day) return null;
+  const today = new Date(year, month - 1, day);
+  if (Number.isNaN(today.getTime())) return null;
+
+  const iso = (date) => {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    const d = String(date.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  };
+  const startOfMonth = (date) => new Date(date.getFullYear(), date.getMonth(), 1);
+  const endOfMonth = (date) => new Date(date.getFullYear(), date.getMonth() + 1, 0);
+  const startOfWeek = (date) => {
+    const copy = new Date(date);
+    const weekday = copy.getDay();
+    const diff = weekday === 0 ? -6 : 1 - weekday;
+    copy.setDate(copy.getDate() + diff);
+    copy.setHours(0, 0, 0, 0);
+    return copy;
+  };
+  const addMonths = (date, months) => {
+    const copy = new Date(date.getFullYear(), date.getMonth(), 1);
+    copy.setMonth(copy.getMonth() + months);
+    return copy;
+  };
 
   let from;
   let to;
@@ -256,34 +280,37 @@ function ofApplyQuickRange(range) {
     from = today;
     to = today;
   } else if (range === "semana") {
-    from = ofStartOfWeek(today);
-    to = ofEndOfWeek(today);
+    from = startOfWeek(today);
+    to = today;
   } else if (range === "mes") {
-    from = ofStartOfMonth(today);
-    to = ofEndOfMonth(today);
+    from = startOfMonth(today);
+    to = today;
   } else if (range === "mes-passado") {
-    const lastMonth = ofAddMonths(today, -1);
-    from = ofStartOfMonth(lastMonth);
-    to = ofEndOfMonth(lastMonth);
+    const lastMonth = addMonths(today, -1);
+    from = startOfMonth(lastMonth);
+    to = endOfMonth(lastMonth);
   } else if (range === "trimestre") {
-    // Rolling three months, matching how "12 meses" works rather than the
-    // calendar quarter it used to mean. In the first month of a quarter the
-    // calendar reading collapses to the current month — on 27 July it returned
-    // 1–27 July, indistinguishable from "Este mês" — which makes the button
-    // look broken exactly when someone reaches for a wider view.
-    from = ofStartOfMonth(ofAddMonths(today, -2));
+    // Três meses corridos, como "12 meses", e não o trimestre civil. No
+    // primeiro mês do trimestre o civil colapsava no mês corrente.
+    from = startOfMonth(addMonths(today, -2));
     to = today;
   } else if (range === "ytd") {
     from = new Date(today.getFullYear(), 0, 1);
     to = today;
   } else if (range === "12m") {
-    from = ofStartOfMonth(ofAddMonths(today, -11));
+    from = startOfMonth(addMonths(today, -11));
     to = today;
   } else {
-    return;
+    return null;
   }
 
-  ofSetDateRange(ofToDateInputValue(from), ofToDateInputValue(to));
+  return { from: iso(from), to: iso(to) };
+}
+
+function ofApplyQuickRange(range) {
+  const bounds = ofQuickRangeBounds(range, ofToDateInputValue(new Date()));
+  if (!bounds) return;
+  ofSetDateRange(bounds.from, bounds.to);
 }
 
 // `new Date("2026-07-01")` parses as UTC midnight, which in UTC-3 lands on
@@ -1825,27 +1852,26 @@ function ofRenderSummary(transactions) {
   `;
 }
 
-// Cluster is an independent axis from Natureza (FCO/FCI/FCF) — it's the
-// client's own granular chart-of-accounts bucket. A known supplier/CNPJ rule
-// (Settings → Clusterização de Fornecedores) is tried first; when a
-// transaction's counterparty isn't yet in that table, the AI picks from the
-// same cluster list and the supplier gets "learned" as a new rule for next
-// time — so this badge can show either source.
+// Cluster do lançamento: manual, DE/PARA, ERP ou uma classificação antiga
+// que permanece gravada. Sem rótulo, o lançamento segue pendente.
 function ofClusterBadge(transaction) {
   const label = transaction.cluster_label;
   if (!label) {
-    // cluster_source === "ai" with no label means the AI already looked at
-    // this one and genuinely found no confident match (vs. simply never
-    // having been attempted yet) — worth a manual look, so flag it distinctly.
-    if (transaction.cluster_source === "ai") {
-      return `<span title="A IA não encontrou um cluster confiável — atribua manualmente em Clusterização de Fornecedores" style="font-size:11px;color:#f0a93c;font-weight:600">Sem correspondência</span>`;
+    if (transaction.cluster_source) {
+      return `<span title="Este lançamento ficou sem cluster. A classificação manual continua disponível." style="font-size:11px;color:#f0a93c;font-weight:600">Sem correspondência</span>`;
     }
     return `<span style="font-size:11px;color:var(--muted)">—</span>`;
   }
+  const titles = {
+    rule: "Definido pelo DE/PARA",
+    erp: "Definido pela base do ERP",
+    manual: "Classificação manual",
+    ai: "Classificação anterior",
+  };
+  const title = titles[transaction.cluster_source] || "Classificação do lançamento";
   const isRule = transaction.cluster_source === "rule";
   const bg = isRule ? "rgba(91,157,255,.15)" : "rgba(45,212,160,.15)";
   const fg = isRule ? "#5b9dff" : "#2dd4a0";
-  const title = isRule ? "Definido por regra de fornecedor" : "Classificado por IA (novo fornecedor)";
   return `<span title="${title}" style="font-size:11px;padding:2px 7px;border-radius:4px;background:${bg};color:${fg};font-weight:600">${ofEscapeHtml(label)}</span>`;
 }
 
@@ -2022,12 +2048,9 @@ async function ofOnGroupButtonClick() {
   await ofGroupSelectedTransactions();
 }
 
-// Same "still needs work" definition classify-transactions uses server-side
-// (see needsClusterClassification in supabase/functions/classify-transactions)
-// — either axis never attempted, or the AI tried the cluster and found
-// nothing confident. Used by the "Mostrar apenas não classificadas" filter
-// so what's shown here matches exactly what a classify-transactions run
-// would still pick up.
+// Lançamento ainda sem cluster, ou tentativa antiga que gravou origem e
+// não gravou rótulo. A classificação automática só percorre cluster vazio
+// e não reescreve o que já está gravado.
 function ofTransactionNeedsClassification(t) {
   return t.nature_source == null || t.cluster_source == null ||
     (t.cluster_source === "ai" && t.cluster_category_id == null);
@@ -5031,9 +5054,7 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
   _ofClassifyRunActive = true;
 
   const totals = {
-    corrections_applied: 0, nature_classified: 0, cluster_matched: 0,
-    cluster_ai_classified: 0, new_suppliers_learned: 0,
-    cluster_ai_unresolved: 0, failed_ai_chunks: 0,
+    corrections_applied: 0, cluster_matched: 0, erp_classified: 0, cluster_pending: 0,
   };
   let batches = 0;
   let cursor = resumeCursor;
@@ -5048,8 +5069,8 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
   try {
     while (remaining === "more" && batches < OF_MAX_CLASSIFY_BATCHES) {
       batches++;
-      const soFarBeforeThisBatch = totals.nature_classified + totals.cluster_matched +
-        totals.cluster_ai_classified + totals.corrections_applied;
+      const soFarBeforeThisBatch = totals.cluster_matched + totals.erp_classified +
+        totals.corrections_applied;
       const totalLabel = estimatedTotalBatches ? ` de ~${estimatedTotalBatches}` : "";
       if (btn && batches > 1) btn.textContent = `Classificando… (lote ${batches}${totalLabel})`;
       if (statusEl) statusEl.textContent = `Lote ${batches}${totalLabel} · ${soFarBeforeThisBatch} classificada(s) até agora`;
@@ -5072,12 +5093,9 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
       }
 
       totals.corrections_applied += data?.corrections_applied || 0;
-      totals.nature_classified += data?.nature_classified || 0;
       totals.cluster_matched += data?.cluster_matched || 0;
-      totals.cluster_ai_classified += data?.cluster_ai_classified || 0;
-      totals.new_suppliers_learned += data?.new_suppliers_learned || 0;
-      totals.cluster_ai_unresolved += data?.cluster_ai_unresolved || 0;
-      totals.failed_ai_chunks += data?.failed_ai_chunks || 0;
+      totals.erp_classified += data?.erp_classified || 0;
+      totals.cluster_pending += data?.cluster_pending || 0;
 
       console.log(
         `classify-transactions: lote ${batches}${estimatedTotalBatches ? `/${estimatedTotalBatches}` : ""} concluído`,
@@ -5088,23 +5106,19 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
       cursor = data?.next_cursor || null;
     }
 
-    const totalClassified = totals.nature_classified + totals.cluster_matched +
-      totals.cluster_ai_classified + totals.corrections_applied;
+    const totalClassified = totals.cluster_matched + totals.erp_classified + totals.corrections_applied;
     const progressSoFar = batches > 1
       ? ` ${totalClassified} classificada(s) em ${batches - (wasCancelled ? 1 : 0)} lote(s) antes de parar.`
       : "";
     const summary = wasCancelled
       ? `Classificação interrompida a pedido.${progressSoFar}`
-      : totalClassified || totals.cluster_ai_unresolved || totals.failed_ai_chunks
+      : totalClassified || totals.cluster_pending
         ? [
             batches > 1 ? `${batches} lote(s) processado(s)` : null,
-            totals.corrections_applied ? `${totals.corrections_applied} aplicada(s) por correção manual salva anteriormente` : null,
-            `${totals.nature_classified} classificada(s) por natureza`,
-            `${totals.cluster_matched} por regra de fornecedor`,
-            `${totals.cluster_ai_classified} por IA (fornecedor novo)`,
-            totals.new_suppliers_learned ? `${totals.new_suppliers_learned} novo(s) fornecedor(es) aprendido(s)` : null,
-            totals.cluster_ai_unresolved ? `${totals.cluster_ai_unresolved} sem cluster confiável (IA não encontrou correspondência — precisa de ajuste manual)` : null,
-            totals.failed_ai_chunks ? `${totals.failed_ai_chunks} lote(s) de IA falharam e ficarão pendentes para o próximo clique` : null,
+            totals.corrections_applied ? `${totals.corrections_applied} natureza(s) aplicada(s) por correção já salva` : null,
+            totals.cluster_matched ? `${totals.cluster_matched} pelo DE/PARA` : null,
+            totals.erp_classified ? `${totals.erp_classified} pela base do ERP` : null,
+            totals.cluster_pending ? `${totals.cluster_pending} sem correspondência, pendente(s)` : null,
           ].filter(Boolean).join(" · ") + (remaining === "more" ? " — ainda há mais; clique novamente para continuar." : ".")
         : "Nenhuma transação pendente de classificação.";
     if (btn) { btn.textContent = originalText; btn.disabled = false; }

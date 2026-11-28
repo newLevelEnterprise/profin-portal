@@ -62,16 +62,19 @@
         </div>
       </div>
 
-      <nav class="tabnav">
-        <div class="tab active" onclick="goTab(0,this)">Visão geral</div>
-        <div class="tab" onclick="goTab(1,this)">Open Finance</div>
-        <div class="tab" onclick="goTab(2,this)">Projeção 13 Semanas</div>
-        <div class="tab" onclick="goTab(3,this)">Orçado vs Realizado</div>
+      <!-- Visão geral, Open Finance, Projeção e Orçado ficam fora da navegação
+           para todo perfil. O markup permanece para não perder o que já foi
+           calculado; a barra só aparece quando sobra uma aba visível. -->
+      <nav class="tabnav" id="dashboardTabnav" hidden>
+        <div class="tab" onclick="goTab(0,this)" hidden>Visão geral</div>
+        <div class="tab" onclick="goTab(1,this)" hidden>Open Finance</div>
+        <div class="tab" onclick="goTab(2,this)" hidden>Projeção 13 Semanas</div>
+        <div class="tab" onclick="goTab(3,this)" hidden>Orçado vs Realizado</div>
         <div class="tab" id="cvTab" onclick="goTab(4,this)" hidden>Fluxo de caixa</div>
       </nav>
 
-      <!-- PAGE 1 — VISÃO GERAL -->
-      <div class="page active" id="p0">
+      <!-- PAGE 1 — VISÃO GERAL (oculta; não nasce ativa) -->
+      <div class="page" id="p0">
         <div class="kpi-row" id="p0-kpis"></div>
 
         <div class="card" id="p0CardBanco" style="margin-bottom:18px">
@@ -387,8 +390,8 @@
         </select>
       </label>
       <p style="font-size:11.5px;color:var(--muted);margin:10px 0 0;line-height:1.5">
-        Ao salvar, essa correção é aplicada a esta transação e registrada para que a IA use o mesmo
-        critério em futuras transações deste fornecedor.
+        Ao salvar, a classificação fica nesta transação. Com CPF/CNPJ da contraparte, o cluster
+        atualiza o DE/PARA desse documento. A natureza alterada vale para saídas futuras ainda sem natureza.
       </p>
       <div id="txEditStatus" style="margin-top:8px;font-size:12.5px;color:var(--muted);min-height:18px"></div>
       <div class="modal-actions">
@@ -432,17 +435,17 @@
         <button class="btn-secondary" id="classifyModeModalClose" style="padding:4px 10px;font-size:12px">✕</button>
       </div>
       <p style="font-size:13px;color:var(--muted);margin:0 0 16px;line-height:1.6">
-        Escolha o que classificar. Reprocessar tudo é mais lento e consome mais tokens de IA, mas também
-        reaplica correções e regras novas às transações já classificadas.
+        Escolha o que classificar. O lançamento recebe o DE/PARA pelo CPF/CNPJ e, se a organização
+        tiver base, o ERP. O que já está classificado não é reescrito.
       </p>
       <div style="display:flex;flex-direction:column;gap:10px">
         <button class="btn-secondary" id="classifyModePending" style="text-align:left;padding:12px 14px">
           <div style="font-weight:700;font-size:13px">Apenas pendentes</div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;font-weight:400">Classifica somente transações que ainda não têm natureza ou cluster. Mais rápido e econômico.</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;font-weight:400">Classifica lançamentos que ainda estão sem cluster.</div>
         </button>
         <button class="btn-secondary" id="classifyModeAll" style="text-align:left;padding:12px 14px">
           <div style="font-weight:700;font-size:13px">Classificar tudo</div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;font-weight:400">Reprocessa todas as transações do período, inclusive as já classificadas.</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:2px;font-weight:400">Percorre os lançamentos da organização. Classificações já gravadas permanecem.</div>
         </button>
       </div>
       <div id="classifyModeStatus" style="margin-top:12px;font-size:12.5px;color:var(--muted);min-height:18px"></div>
@@ -473,21 +476,21 @@
         renderChatWidget();
 
         // Aba "Fluxo de caixa": só aparece se a organização tiver a visão
-        // ligada. Não espera — a pintura das outras abas não depende dela.
+        // ligada. As outras quatro abas estão ocultas para todo perfil, então
+        // a pintura inicial é a desta aba — quando ela existe.
         if (typeof cvSetupTab === "function") {
-          cvSetupTab(session);
+          await cvSetupTab(session);
         }
 
-        // Render through the same path a tab switch uses, rather than naming
-        // painters here. This bootstrap used to call paintOpenFinanceDashboard
-        // and paintOpenFinanceEntradasSaidas directly, and when the cluster
-        // chart was later added to Visão Geral only the tab-switch path learned
-        // about it — so on a fresh load that chart stayed blank until the user
-        // happened to change tabs or the period. Deferring to ofRenderActiveTab
-        // keeps "what this tab needs" defined in exactly one place, so the two
-        // entry points cannot drift apart again.
-        if (typeof ofRefreshOpenFinanceActiveTab === "function") {
-          await ofRefreshOpenFinanceActiveTab();
+        const cashTab = document.getElementById("cvTab");
+        if (cashTab && !cashTab.hidden && typeof goTab === "function") {
+          await goTab(4, cashTab);
+        }
+
+        // A classificação segue mesmo com a aba Open Finance fora da tela.
+        // É processamento do que já está no banco, não uma seção visível.
+        if (typeof ofCheckClassificationJob === "function") {
+          ofCheckClassificationJob(session);
         }
       })();
     </script>

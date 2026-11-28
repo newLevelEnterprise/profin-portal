@@ -229,6 +229,7 @@ body.dashboard-page {
 .tab{padding:0 0 14px;font-size:14px;font-weight:500;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;transition:all .15s;white-space:nowrap;user-select:none}
 .tab:hover{color:var(--ink2)}
 .tab.active{color:var(--ink);border-bottom-color:var(--accent);font-weight:700}
+.tabnav[hidden],.tabnav .tab[hidden]{display:none !important}
 
 /* ── LAYOUT ── */
 .page{display:none;padding:24px 32px 48px;max-width:1300px;margin:0 auto}

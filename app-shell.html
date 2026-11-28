@@ -102,8 +102,8 @@
       <div class="welcome-title" id="welcomeTitle">Bem-vindo(a)!</div>
       <p class="welcome-sub" id="welcomeSub">Aqui vai um resumo rápido do que você pode fazer por aqui.</p>
       <ul class="welcome-tips">
-        <li><span class="wt-icon">📄</span><span>Envie balancetes em <strong style="color:var(--ink)">Documentos</strong> — a IA extrai e classifica os dados automaticamente.</span></li>
-        <li><span class="wt-icon">📊</span><span>Acompanhe DRE, Balanço e Fluxo de Caixa consolidados em <strong style="color:var(--ink)">Resultados Financeiros</strong>.</span></li>
+        <li><span class="wt-icon">📊</span><span>Acompanhe saldo, entradas e saídas em <strong style="color:var(--ink)">Visão Financeira Gerencial</strong>.</span></li>
+        <li><span class="wt-icon">📘</span><span>Consulte o <strong style="color:var(--ink)">Tutorial</strong> para entender melhor os indicadores.</span></li>
         <li><span class="wt-icon">💬</span><span>Tire dúvidas a qualquer momento com o <strong style="color:var(--ink)">CFO Copiloto</strong>.</span></li>
       </ul>
       <button id="welcomeCta" class="btn-primary" style="width:100%">Vamos começar →</button>
@@ -120,7 +120,12 @@
       if (!session) return;
 
       const params = new URLSearchParams(window.location.search);
-      const startPage = params.get("page") || "dashboard.html";
+      const requestedPage = params.get("page") || "dashboard.html";
+      // Resultados e Documentos saíram do menu. Um endereço antigo abre a
+      // visão que continua na navegação, em vez da seção oculta.
+      const startPage = typeof isHiddenNavPage === "function" && isHiddenNavPage(requestedPage)
+        ? "dashboard.html"
+        : requestedPage;
       const frame = document.getElementById("contentFrame");
 
       renderAppShell(startPage, session);
@@ -203,8 +208,11 @@
       }
 
       function navigate(page) {
-        frame.src = frameUrlFor(page);
-        highlight(page);
+        const target = typeof isHiddenNavPage === "function" && isHiddenNavPage(page)
+          ? "dashboard.html"
+          : page;
+        frame.src = frameUrlFor(target);
+        highlight(target);
       }
 
       function currentPage() {
