@@ -501,13 +501,15 @@ window.paintCashflowView = async function paintCashflowView(session) {
 
   let data;
   let titlesByTx;
+  let catalog = [];
   try {
-    [data, titlesByTx] = await Promise.all([
+    [data, titlesByTx, catalog] = await Promise.all([
       ofGetAllClassifiedTransactions(session),
       cvLoadErpTitles(session.orgId, from, to).catch((err) => {
         console.warn("Fluxo de caixa: títulos do ERP indisponíveis", err);
         return new Map();
       }),
+      cvLoadClusterNames(session.orgId),
     ]);
   } catch (err) {
     if (ofIsStaleRender("cashflowView", generation)) return;
@@ -544,6 +546,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
     titlesByTx,
     bankByAccount: ofBuildBankNameByAccountId(data.accounts, data.pluggyItemsById),
     nameByDocument: cvNamesByDocument(data.transactions, cvIsPayroll),
+    catalog,
   };
 
   cvRenderChart();
@@ -584,8 +587,23 @@ function cvRenderDetail() {
   const transactions = cvTransactionsInRange();
   cvRenderCards(transactions);
   cvRenderBanks(transactions);
-  cvRenderNature(transactions);
+  cvRenderNature(transactions, _cvState.catalog || []);
   cvRenderCounterparties(transactions);
+}
+
+async function cvLoadClusterNames(orgId) {
+  try {
+    const { data, error } = await supabaseClient
+      .from("cluster_categories")
+      .select("name")
+      .eq("org_id", orgId)
+      .order("name");
+    if (error) throw error;
+    return (data || []).map((category) => category.name);
+  } catch (err) {
+    console.warn("Fluxo de caixa: categorias indisponíveis", err);
+    return [];
+  }
 }
 
 function cvMoney(value) {
@@ -842,11 +860,22 @@ function cvTxListHtml(entries, { showPartial = false, sign = 1 } = {}) {
     </div>`;
 }
 
-function cvRenderNature(transactions) {
+function cvRenderNature(transactions, catalogNames) {
   const el = document.getElementById("cvNature");
   if (!el) return;
   const sides = cvNatureBreakdown(transactions, ofEffectiveAmount);
-  if (!sides[0].count && !sides[1].count) {
+  const saida = sides[1];
+  const present = new Set((saida?.clusters || []).map((cluster) => cluster.label));
+  for (const name of catalogNames || []) {
+    const label = String(name || "").trim();
+    if (!label || present.has(label)) continue;
+    saida.clusters.push({ label, total: 0, count: 0, transactions: [] });
+    present.add(label);
+  }
+  if (saida) {
+    saida.clusters.sort((a, b) => b.total - a.total || a.label.localeCompare(b.label, "pt"));
+  }
+  if (!sides[0].count && !sides[1].count && !(saida && saida.clusters.length)) {
     el.innerHTML = `<div class="cs" style="padding:8px 0">Sem entradas nem saídas no período.</div>`;
     return;
   }

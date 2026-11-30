@@ -1162,7 +1162,7 @@ const OF_SNAPSHOT_STORE = "snapshots";
 // e reaproveitá-lo faria qualquer recorte específico devolver tela vazia — sem
 // erro nenhum, parecendo "não houve movimento no período". Subir a versão
 // descarta o snapshot antigo e força uma busca.
-const OF_SNAPSHOT_SHAPE = 3;
+const OF_SNAPSHOT_SHAPE = 4;
 
 function ofOpenSnapshotDb() {
   return new Promise((resolve, reject) => {
