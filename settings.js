@@ -3443,6 +3443,7 @@ async function paintBillingSection(session) {
   initClusterCategoryEditor(session);
   await loadClusterRules(session);
   populateClusterCategoryOptions();
+  await initExtraRules(session);
 
   const userModal = document.getElementById("userModalRoot");
 

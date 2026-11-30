@@ -1864,6 +1864,7 @@ function ofClusterBadge(transaction) {
   }
   const titles = {
     rule: "Definido pelo DE/PARA",
+    extra: "Definido por regra adicional",
     erp: "Definido pela base do ERP",
     manual: "Classificação manual",
     ai: "Classificação anterior",
