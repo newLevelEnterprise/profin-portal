@@ -187,12 +187,16 @@ function cvNatureBreakdown(transactions, amountOf) {
     { side: "saida", label: "Saídas", total: 0, count: 0, clusters: new Map() },
   ];
   for (const t of transactions) {
-    const amount = amountOf(t);
-    if (!amount) continue;
-    const side = amount > 0 ? sides[0] : sides[1];
-    const label = (t.cluster_label ?? "").trim() || "Sem classificação";
-    const key = label.toLocaleLowerCase("pt-BR");
-    const cluster = side.clusters.get(key) ?? { label, total: 0, count: 0, transactions: [] };
+    const amount = Number(amountOf(t)) || 0;
+    const label = (t.cluster_label ?? "").trim();
+    // Categoria sem lançamento não entra. Lançamento classificado com saldo
+    // zero continua na lista. Sem rótulo e sem valor não cria linha.
+    if (!label && !amount) continue;
+    const direction = amount !== 0 ? amount : Number(t.amount) || 0;
+    const side = direction > 0 ? sides[0] : sides[1];
+    const shown = label || "Sem classificação";
+    const key = shown.toLocaleLowerCase("pt-BR");
+    const cluster = side.clusters.get(key) ?? { label: shown, total: 0, count: 0, transactions: [] };
     cluster.total += Math.abs(amount);
     cluster.count += 1;
     cluster.transactions.push(t);
@@ -205,7 +209,7 @@ function cvNatureBreakdown(transactions, amountOf) {
     label: s.label,
     total: s.total,
     count: s.count,
-    clusters: [...s.clusters.values()].sort((a, b) => b.total - a.total),
+    clusters: [...s.clusters.values()].sort((a, b) => b.total - a.total || a.label.localeCompare(b.label, "pt")),
   }));
 }
 
@@ -501,15 +505,13 @@ window.paintCashflowView = async function paintCashflowView(session) {
 
   let data;
   let titlesByTx;
-  let catalog = [];
   try {
-    [data, titlesByTx, catalog] = await Promise.all([
+    [data, titlesByTx] = await Promise.all([
       ofGetAllClassifiedTransactions(session),
       cvLoadErpTitles(session.orgId, from, to).catch((err) => {
         console.warn("Fluxo de caixa: títulos do ERP indisponíveis", err);
         return new Map();
       }),
-      cvLoadClusterNames(session.orgId),
     ]);
   } catch (err) {
     if (ofIsStaleRender("cashflowView", generation)) return;
@@ -546,7 +548,6 @@ window.paintCashflowView = async function paintCashflowView(session) {
     titlesByTx,
     bankByAccount: ofBuildBankNameByAccountId(data.accounts, data.pluggyItemsById),
     nameByDocument: cvNamesByDocument(data.transactions, cvIsPayroll),
-    catalog,
   };
 
   cvRenderChart();
@@ -587,23 +588,8 @@ function cvRenderDetail() {
   const transactions = cvTransactionsInRange();
   cvRenderCards(transactions);
   cvRenderBanks(transactions);
-  cvRenderNature(transactions, _cvState.catalog || []);
+  cvRenderNature(transactions);
   cvRenderCounterparties(transactions);
-}
-
-async function cvLoadClusterNames(orgId) {
-  try {
-    const { data, error } = await supabaseClient
-      .from("cluster_categories")
-      .select("name")
-      .eq("org_id", orgId)
-      .order("name");
-    if (error) throw error;
-    return (data || []).map((category) => category.name);
-  } catch (err) {
-    console.warn("Fluxo de caixa: categorias indisponíveis", err);
-    return [];
-  }
 }
 
 function cvMoney(value) {
@@ -860,22 +846,14 @@ function cvTxListHtml(entries, { showPartial = false, sign = 1 } = {}) {
     </div>`;
 }
 
-function cvRenderNature(transactions, catalogNames) {
+function cvRenderNature(transactions) {
   const el = document.getElementById("cvNature");
   if (!el) return;
-  const sides = cvNatureBreakdown(transactions, ofEffectiveAmount);
-  const saida = sides[1];
-  const present = new Set((saida?.clusters || []).map((cluster) => cluster.label));
-  for (const name of catalogNames || []) {
-    const label = String(name || "").trim();
-    if (!label || present.has(label)) continue;
-    saida.clusters.push({ label, total: 0, count: 0, transactions: [] });
-    present.add(label);
-  }
-  if (saida) {
-    saida.clusters.sort((a, b) => b.total - a.total || a.label.localeCompare(b.label, "pt"));
-  }
-  if (!sides[0].count && !sides[1].count && !(saida && saida.clusters.length)) {
+  const sides = cvNatureBreakdown(transactions, ofEffectiveAmount).map((side) => ({
+    ...side,
+    clusters: side.clusters.filter((cluster) => cluster.count > 0),
+  }));
+  if (!sides[0].count && !sides[1].count) {
     el.innerHTML = `<div class="cs" style="padding:8px 0">Sem entradas nem saídas no período.</div>`;
     return;
   }
