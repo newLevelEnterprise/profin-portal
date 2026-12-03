@@ -936,12 +936,9 @@ function cvRenderNature(transactions, categoriesById) {
                   .sort((a, b) => Math.abs(ofEffectiveAmount(b)) - Math.abs(ofEffectiveAmount(a)))
                   .map((t) => ({ transaction: t }))
               ));
-              const conciliaTag = cluster.conciliacao
-                ? ` <span class="cs" title="Conciliado: exibe o saldo líquido desta classificação">(líquido)</span>`
-                : "";
               return `
                 <div class="cv-row cv-l2 cv-click" role="button" tabindex="0" aria-expanded="${open}" data-cv-toggle="${ofEscapeHtml(key)}">
-                  <span><span class="cv-caret"></span>${ofEscapeHtml(cluster.label)}${conciliaTag} <span class="cs">(${cluster.count})</span></span>
+                  <span><span class="cv-caret"></span>${ofEscapeHtml(cluster.label)} <span class="cs">(${cluster.count})</span></span>
                   <span class="cv-share"><i style="width:${(share * 100).toFixed(1)}%"></i><b>${(share * 100).toFixed(1).replace(".", ",")}%</b></span>
                   <span class="cv-num">${cvMoney(sign * cluster.total)}</span>
                 </div>
