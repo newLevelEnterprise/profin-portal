@@ -10,8 +10,8 @@
  * Não altera o amount efetivo das linhas. O saldo líquido geral
  * (entradas − saídas) permanece o mesmo com a opção ligada ou desligada.
  *
- * Espelhado em cashflow-view.js (`cvNatureBreakdown` / `cvSummarize`) e em
- * openfinance-dashboard.js (distribuição por cluster).
+ * Fonte única: o frontend importa este módulo (mesmo padrão de
+ * settings-extra-rules.js). Não espelhar a matemática nos scripts da UI.
  */
 
 /**
@@ -162,8 +162,37 @@ export function natureBreakdown(transactions, amountOf, categoriesById) {
     label: side.label,
     total: side.total,
     count: side.count,
-    clusters: [...side.clusters.values()].sort((a, b) => b.total - a.total),
+    clusters: [...side.clusters.values()].sort(
+      (a, b) => b.total - a.total || a.label.localeCompare(b.label, "pt")
+    ),
   }));
+}
+
+/**
+ * Folhas entrada/saída já conciliadas — usada pela distribuição por cluster.
+ *
+ * @template {ClassifiedRow} T
+ * @param {ReadonlyArray<T>} transactions
+ * @param {(t: T) => number} amountOf
+ * @param {ReadonlyMap<string, ClusterCategory> | Record<string, ClusterCategory> | null | undefined} [categoriesById]
+ * @returns {Array<{ label: string, total: number, count: number, transactions: T[], side: "entrada" | "saida", categoryId: string | null }>}
+ */
+export function buildConciliatedLeaves(transactions, amountOf, categoriesById) {
+  /** @type {Array<{ label: string, total: number, count: number, transactions: T[], side: "entrada" | "saida", categoryId: string | null }>} */
+  const leaves = [];
+  for (const side of natureBreakdown(transactions, amountOf, categoriesById)) {
+    for (const cluster of side.clusters) {
+      leaves.push({
+        label: cluster.label,
+        total: cluster.total,
+        count: cluster.count,
+        transactions: cluster.transactions,
+        side: /** @type {"entrada" | "saida"} */ (side.side),
+        categoryId: cluster.classificationId,
+      });
+    }
+  }
+  return leaves;
 }
 
 /**

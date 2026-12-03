@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildConciliatedLeaves,
   natureBreakdown,
   roundMoney,
   signedContributions,
@@ -80,5 +81,51 @@ describe("extras", () => {
       { amount: 500, cluster_category_id: "cat-outros", cluster_label: "O" },
     ], amountOf, cats(SALARIOS, { id: "cat-outros", name: "O", conciliacao: false }));
     assert.deepEqual(c.map((x) => x.amount).sort((a, b) => a - b), [-6000, 500]);
+  });
+  it("respeita filtro de periodo aplicado a montante", () => {
+    const all = [
+      { amount: -8000, date: "2026-01-10", cluster_category_id: "cat-salarios", cluster_label: "S" },
+      { amount: 2000, date: "2026-02-10", cluster_category_id: "cat-salarios", cluster_label: "S" },
+    ];
+    const period = all.filter((t) => t.date >= "2026-01-01" && t.date <= "2026-01-31");
+    const t = summarizeWithConciliation(period, amountOf, cats(SALARIOS));
+    assert.equal(t.saidas, 8000);
+    assert.equal(t.entradas, 0);
+  });
+  it("isolamento por empresa a montante", () => {
+    const all = [
+      { amount: -8000, company_id: "c1", cluster_category_id: "cat-salarios", cluster_label: "S" },
+      { amount: 2000, company_id: "c2", cluster_category_id: "cat-salarios", cluster_label: "S" },
+    ];
+    const t = summarizeWithConciliation(all.filter((x) => x.company_id === "c1"), amountOf, cats(SALARIOS));
+    assert.equal(t.saidas, 8000);
+    assert.equal(t.entradas, 0);
+  });
+  it("toggle true para false restaura bruto", () => {
+    const txs = [
+      { amount: -8000, cluster_category_id: "cat-salarios", cluster_label: "S" },
+      { amount: 2000, cluster_category_id: "cat-salarios", cluster_label: "S" },
+    ];
+    const on = summarizeWithConciliation(txs, amountOf, cats(SALARIOS));
+    const off = summarizeWithConciliation(txs, amountOf, cats(SALARIOS_OFF));
+    assert.equal(on.saidas, 6000);
+    assert.equal(off.entradas, 2000);
+    assert.equal(off.saidas, 8000);
+  });
+  it("buildConciliatedLeaves alinha com natureBreakdown", () => {
+    const txs = [
+      { amount: -8000, cluster_category_id: "cat-salarios", cluster_label: "S" },
+      { amount: 2000, cluster_category_id: "cat-salarios", cluster_label: "S" },
+      { amount: 500, cluster_category_id: "cat-outros", cluster_label: "O" },
+    ];
+    const leaves = buildConciliatedLeaves(
+      txs,
+      amountOf,
+      cats(SALARIOS, { id: "cat-outros", name: "O", conciliacao: false })
+    );
+    assert.deepEqual(
+      leaves.map((l) => `${l.side}:${l.total}`).sort(),
+      ["entrada:500", "saida:6000"]
+    );
   });
 });

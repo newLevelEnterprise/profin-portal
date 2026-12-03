@@ -3199,7 +3199,10 @@ async function paintOpenFinanceClusterDistribution(session) {
   try {
     const { from, to } = ofGetDateRange();
     const { transactions: allTransactions, accounts, pluggyItemsById } = await ofGetAllClassifiedTransactions(session);
-    await ofLoadClassificationCategories(session.orgId, { forceClusters: true });
+    await Promise.all([
+      ofLoadClassificationCategories(session.orgId, { forceClusters: true }),
+      ofEnsureConciliation(),
+    ]);
     if (ofIsStaleRender("paintOpenFinanceClusterDistribution", myGeneration)) {
       // A newer pass has already taken over — don't leave this chart's
       // spinner stuck forever just because this stale pass never reaches
@@ -5330,86 +5333,23 @@ async function ofLoadClassificationCategories(orgId, { forceClusters = false } =
   if (needRules) _ofSupplierRules = ruleRows || [];
 }
 
-function ofRoundMoney(value) {
-  return Math.round((Number(value) || 0) * 100) / 100;
+/** @type {typeof import("./src/domain/cluster-conciliation.js") | null} */
+let _ofConciliation = null;
+async function ofEnsureConciliation() {
+  if (!_ofConciliation) {
+    _ofConciliation = await import("./src/domain/cluster-conciliation.js");
+  }
+  return _ofConciliation;
 }
 
-/** Espelha src/domain/cluster-conciliation.js para a distribuição por cluster. */
-function ofBuildConciliatedClusterLeaves(transactions, amountOf, clusterCategoryById) {
-  const buckets = new Map();
-  for (const t of transactions) {
-    const amount = amountOf(t);
-    if (!amount) continue;
-    const id = t.cluster_category_id || null;
-    const rawLabel = (t.cluster_label || "").trim() || "Sem cluster";
-    const cat = id ? clusterCategoryById.get(id) : null;
-    const conciliacao = Boolean(cat?.conciliacao);
-    const key = id ? `id:${id}` : `label:${rawLabel.toLocaleLowerCase("pt-BR")}`;
-    const label = (cat?.name || rawLabel).trim() || "Sem cluster";
-    const bucket = buckets.get(key) || {
-      key,
-      id,
-      label,
-      conciliacao,
-      net: 0,
-      transactions: [],
-    };
-    bucket.net = ofRoundMoney(bucket.net + amount);
-    bucket.transactions.push(t);
-    buckets.set(key, bucket);
-  }
+function ofRoundMoney(value) {
+  return (_ofConciliation?.roundMoney || ((n) => Math.round((Number(n) || 0) * 100) / 100))(value);
+}
 
-  const leaves = [];
-  for (const bucket of buckets.values()) {
-    if (bucket.conciliacao) {
-      const net = ofRoundMoney(bucket.net);
-      if (net === 0) continue;
-      leaves.push({
-        label: bucket.label,
-        total: Math.abs(net),
-        count: bucket.transactions.length,
-        transactions: bucket.transactions,
-        side: net > 0 ? "entrada" : "saida",
-        categoryId: bucket.id,
-      });
-      continue;
-    }
-    const pos = [];
-    const neg = [];
-    let posTotal = 0;
-    let negTotal = 0;
-    for (const t of bucket.transactions) {
-      const amount = amountOf(t);
-      if (amount > 0) {
-        pos.push(t);
-        posTotal = ofRoundMoney(posTotal + amount);
-      } else if (amount < 0) {
-        neg.push(t);
-        negTotal = ofRoundMoney(negTotal + Math.abs(amount));
-      }
-    }
-    if (pos.length) {
-      leaves.push({
-        label: bucket.label,
-        total: posTotal,
-        count: pos.length,
-        transactions: pos,
-        side: "entrada",
-        categoryId: bucket.id,
-      });
-    }
-    if (neg.length) {
-      leaves.push({
-        label: bucket.label,
-        total: negTotal,
-        count: neg.length,
-        transactions: neg,
-        side: "saida",
-        categoryId: bucket.id,
-      });
-    }
-  }
-  return leaves;
+/** Usa src/domain/cluster-conciliation.js (fonte única). */
+function ofBuildConciliatedClusterLeaves(transactions, amountOf, clusterCategoryById) {
+  if (!_ofConciliation) throw new Error("Conciliação não carregada");
+  return _ofConciliation.buildConciliatedLeaves(transactions, amountOf, clusterCategoryById);
 }
 
 function ofPopulateEditSelect(selectEl, categories, currentId) {
