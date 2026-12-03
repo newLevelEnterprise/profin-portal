@@ -3199,7 +3199,7 @@ async function paintOpenFinanceClusterDistribution(session) {
   try {
     const { from, to } = ofGetDateRange();
     const { transactions: allTransactions, accounts, pluggyItemsById } = await ofGetAllClassifiedTransactions(session);
-    await ofLoadClassificationCategories(session.orgId);
+    await ofLoadClassificationCategories(session.orgId, { forceClusters: true });
     if (ofIsStaleRender("paintOpenFinanceClusterDistribution", myGeneration)) {
       // A newer pass has already taken over — don't leave this chart's
       // spinner stuck forever just because this stale pass never reaches
@@ -3218,10 +3218,6 @@ async function paintOpenFinanceClusterDistribution(session) {
     // straight from this chart, without being ranked against suppliers by
     // size (an inflow total usually dwarfs any single supplier's spend).
     const effectiveAll = transactions.filter(ofIsEffectiveTransaction);
-    // Direction by the cash amount, not Pluggy's raw sign: a card purchase is
-    // positive on the card but money out.
-    const saidaTxs = effectiveAll.filter((t) => ofEffectiveAmount(t) < 0);
-    const entradaTxs = effectiveAll.filter((t) => ofEffectiveAmount(t) >= 0);
 
     _ofClusterBankNameByAccountId = ofBuildBankNameByAccountId(accounts, pluggyItemsById);
     _ofClusterTxByLabel.clear();
@@ -3229,24 +3225,23 @@ async function paintOpenFinanceClusterDistribution(session) {
     _ofClusterChildrenByLabel.clear();
 
     const clusterCategoryById = new Map((_ofClusterCategories || []).map((c) => [c.id, c]));
+    const leaves = ofBuildConciliatedClusterLeaves(effectiveAll, ofEffectiveAmount, clusterCategoryById);
+    const saidaLeaves = leaves.filter((leaf) => leaf.side === "saida");
+    const entradaLeaves = leaves.filter((leaf) => leaf.side === "entrada");
 
-    // Leaf-level totals first — identical to the flat behaviour this chart
-    // always had. Each leaf's parent (if any) is resolved from the
-    // transaction's own cluster_category_id, not from cluster_label text
-    // matching, since names aren't guaranteed unique/stable the way ids are.
     const leafByLabel = new Map();
-    for (const t of saidaTxs) {
-      const label = t.cluster_label || "Sem cluster";
+    for (const leaf of saidaLeaves) {
+      const label = leaf.label;
       const entry = leafByLabel.get(label) || { count: 0, total: 0 };
-      entry.count += 1;
-      entry.total += Math.abs(ofEffectiveAmount(t));
+      entry.count += leaf.count;
+      entry.total = ofRoundMoney(entry.total + leaf.total);
       leafByLabel.set(label, entry);
 
       if (!_ofClusterTxByLabel.has(label)) _ofClusterTxByLabel.set(label, []);
-      _ofClusterTxByLabel.get(label).push(t);
+      _ofClusterTxByLabel.get(label).push(...leaf.transactions);
 
-      if (!_ofClusterParentByLabel.has(label) && t.cluster_category_id) {
-        const cat = clusterCategoryById.get(t.cluster_category_id);
+      if (!_ofClusterParentByLabel.has(label) && leaf.categoryId) {
+        const cat = clusterCategoryById.get(leaf.categoryId);
         const parentCat = cat?.parent_cluster_id ? clusterCategoryById.get(cat.parent_cluster_id) : null;
         if (parentCat) _ofClusterParentByLabel.set(label, parentCat.name);
       }
@@ -3282,16 +3277,30 @@ async function paintOpenFinanceClusterDistribution(session) {
     // the checkbox lets the user drop it back out to see saída proportions
     // at full resolution without losing the option to bring it back.
     const showEntradas = document.getElementById("ofClusterShowEntradas")?.checked ?? true;
-    if (entradaTxs.length && showEntradas) {
-      const entradaTotal = entradaTxs.reduce((sum, t) => sum + Math.abs(ofEffectiveAmount(t)), 0);
+    const entradaTxs = entradaLeaves.flatMap((leaf) => leaf.transactions);
+    if (entradaLeaves.length && showEntradas) {
+      const entradaTotal = entradaLeaves.reduce((sum, leaf) => sum + leaf.total, 0);
+      const entradaCount = entradaLeaves.reduce((sum, leaf) => sum + leaf.count, 0);
       _ofClusterTxByLabel.set(ENTRADAS_ROW_LABEL, entradaTxs);
-      distRows.unshift([ENTRADAS_ROW_LABEL, { count: entradaTxs.length, total: entradaTotal }]);
+      distRows.unshift([ENTRADAS_ROW_LABEL, { count: entradaCount, total: entradaTotal }]);
 
       // Orgs whose inflows carry real clusters (organizations.inflow_cluster_label)
       // get the "Entradas" row opening into them, like a parent cluster opens
       // its children. Null for everyone else, so their chart is unchanged.
-      const inflowGroups = ofGroupInflowsByLabel(entradaTxs, ofEffectiveAmount);
-      if (inflowGroups) {
+      const hasLegacyOnly =
+        entradaLeaves.length === 1 &&
+        !entradaLeaves[0].categoryId &&
+        (entradaLeaves[0].label === OF_LEGACY_INFLOW_LABEL || entradaLeaves[0].label === "Sem cluster");
+      if (!hasLegacyOnly && entradaLeaves.length) {
+        const inflowGroups = entradaLeaves
+          .map((leaf) => ({
+            label: OF_INFLOW_CHILD_PREFIX + leaf.label,
+            cluster: leaf.label,
+            transactions: leaf.transactions,
+            count: leaf.count,
+            total: leaf.total,
+          }))
+          .sort((a, b) => b.total - a.total);
         _ofClusterChildrenByLabel.set(
           ENTRADAS_ROW_LABEL,
           inflowGroups.map((g) => [g.label, { count: g.count, total: g.total }])
@@ -5271,16 +5280,136 @@ async function ofLoadAllSupplierRules(orgId) {
   }
 }
 
-async function ofLoadClassificationCategories(orgId) {
-  if (_ofNatureCategories && _ofClusterCategories && _ofSupplierRules) return;
-  const [{ data: natureRows }, { data: clusterRows }, { data: ruleRows }] = await Promise.all([
-    supabaseClient.from("nature_position_categories").select("id, name, code").eq("org_id", orgId).order("sort_order"),
-    supabaseClient.from("cluster_categories").select("id, name, code, parent_cluster_id").eq("org_id", orgId).order("sort_order"),
-    ofLoadAllSupplierRules(orgId),
-  ]);
-  _ofNatureCategories = natureRows || [];
-  _ofClusterCategories = clusterRows || [];
-  _ofSupplierRules = ruleRows || [];
+async function ofLoadClassificationCategories(orgId, { forceClusters = false } = {}) {
+  const needNature = !_ofNatureCategories;
+  const needClusters = forceClusters || !_ofClusterCategories;
+  const needRules = !_ofSupplierRules;
+  if (!needNature && !needClusters && !needRules) return;
+
+  const tasks = [];
+  if (needNature) {
+    tasks.push(supabaseClient.from("nature_position_categories").select("id, name, code").eq("org_id", orgId).order("sort_order"));
+  } else {
+    tasks.push(Promise.resolve({ data: _ofNatureCategories }));
+  }
+  if (needClusters) {
+    // Pede conciliacao; se a migration ainda não rodou, cai no select antigo.
+    tasks.push(
+      supabaseClient
+        .from("cluster_categories")
+        .select("id, name, code, parent_cluster_id, conciliacao")
+        .eq("org_id", orgId)
+        .order("sort_order")
+        .then(async (res) => {
+          if (!res.error) return res;
+          const msg = String(res.error.message || "");
+          if (!/conciliacao/i.test(msg)) return res;
+          const fallback = await supabaseClient
+            .from("cluster_categories")
+            .select("id, name, code, parent_cluster_id")
+            .eq("org_id", orgId)
+            .order("sort_order");
+          return {
+            data: (fallback.data || []).map((row) => ({ ...row, conciliacao: false })),
+            error: fallback.error,
+          };
+        })
+    );
+  } else {
+    tasks.push(Promise.resolve({ data: _ofClusterCategories }));
+  }
+  if (needRules) {
+    tasks.push(ofLoadAllSupplierRules(orgId));
+  } else {
+    tasks.push(Promise.resolve({ data: _ofSupplierRules }));
+  }
+
+  const [{ data: natureRows }, { data: clusterRows }, { data: ruleRows }] = await Promise.all(tasks);
+  if (needNature) _ofNatureCategories = natureRows || [];
+  if (needClusters) _ofClusterCategories = clusterRows || [];
+  if (needRules) _ofSupplierRules = ruleRows || [];
+}
+
+function ofRoundMoney(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/** Espelha src/domain/cluster-conciliation.js para a distribuição por cluster. */
+function ofBuildConciliatedClusterLeaves(transactions, amountOf, clusterCategoryById) {
+  const buckets = new Map();
+  for (const t of transactions) {
+    const amount = amountOf(t);
+    if (!amount) continue;
+    const id = t.cluster_category_id || null;
+    const rawLabel = (t.cluster_label || "").trim() || "Sem cluster";
+    const cat = id ? clusterCategoryById.get(id) : null;
+    const conciliacao = Boolean(cat?.conciliacao);
+    const key = id ? `id:${id}` : `label:${rawLabel.toLocaleLowerCase("pt-BR")}`;
+    const label = (cat?.name || rawLabel).trim() || "Sem cluster";
+    const bucket = buckets.get(key) || {
+      key,
+      id,
+      label,
+      conciliacao,
+      net: 0,
+      transactions: [],
+    };
+    bucket.net = ofRoundMoney(bucket.net + amount);
+    bucket.transactions.push(t);
+    buckets.set(key, bucket);
+  }
+
+  const leaves = [];
+  for (const bucket of buckets.values()) {
+    if (bucket.conciliacao) {
+      const net = ofRoundMoney(bucket.net);
+      if (net === 0) continue;
+      leaves.push({
+        label: bucket.label,
+        total: Math.abs(net),
+        count: bucket.transactions.length,
+        transactions: bucket.transactions,
+        side: net > 0 ? "entrada" : "saida",
+        categoryId: bucket.id,
+      });
+      continue;
+    }
+    const pos = [];
+    const neg = [];
+    let posTotal = 0;
+    let negTotal = 0;
+    for (const t of bucket.transactions) {
+      const amount = amountOf(t);
+      if (amount > 0) {
+        pos.push(t);
+        posTotal = ofRoundMoney(posTotal + amount);
+      } else if (amount < 0) {
+        neg.push(t);
+        negTotal = ofRoundMoney(negTotal + Math.abs(amount));
+      }
+    }
+    if (pos.length) {
+      leaves.push({
+        label: bucket.label,
+        total: posTotal,
+        count: pos.length,
+        transactions: pos,
+        side: "entrada",
+        categoryId: bucket.id,
+      });
+    }
+    if (neg.length) {
+      leaves.push({
+        label: bucket.label,
+        total: negTotal,
+        count: neg.length,
+        transactions: neg,
+        side: "saida",
+        categoryId: bucket.id,
+      });
+    }
+  }
+  return leaves;
 }
 
 function ofPopulateEditSelect(selectEl, categories, currentId) {

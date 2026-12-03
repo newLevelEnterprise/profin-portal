@@ -1,0 +1,8 @@
+{
+  "name": "profin-portal",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/domain/cluster-conciliation.test.js"
+  }
+}

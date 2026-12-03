@@ -126,7 +126,69 @@ function cvSumBalances(balances) {
   return total;
 }
 
-function cvSummarize(transactions, amountOf) {
+function cvRoundMoney(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function cvClassificationMeta(transaction, categoriesById) {
+  const id = transaction.cluster_category_id || null;
+  const rawLabel = (transaction.cluster_label ?? "").trim() || "Sem classificação";
+  const category = id && categoriesById ? categoriesById.get(id) : null;
+  const label = (category?.name || rawLabel).trim() || "Sem classificação";
+  const conciliacao = Boolean(category?.conciliacao);
+  const key = id ? `id:${id}` : `label:${rawLabel.toLocaleLowerCase("pt-BR")}`;
+  return { key, id, label, conciliacao };
+}
+
+function cvBuildClassificationBuckets(transactions, amountOf, categoriesById) {
+  const buckets = new Map();
+  for (const transaction of transactions) {
+    const amount = amountOf(transaction);
+    if (!amount) continue;
+    const meta = cvClassificationMeta(transaction, categoriesById);
+    const bucket = buckets.get(meta.key) ?? {
+      key: meta.key,
+      id: meta.id,
+      label: meta.label,
+      conciliacao: meta.conciliacao,
+      net: 0,
+      transactions: [],
+    };
+    bucket.net = cvRoundMoney(bucket.net + amount);
+    bucket.transactions.push(transaction);
+    buckets.set(meta.key, bucket);
+  }
+  return [...buckets.values()];
+}
+
+function cvSignedContributions(transactions, amountOf, categoriesById) {
+  const out = [];
+  for (const bucket of cvBuildClassificationBuckets(transactions, amountOf, categoriesById)) {
+    if (bucket.conciliacao) {
+      const net = cvRoundMoney(bucket.net);
+      if (net === 0) continue;
+      out.push({ amount: net, transactions: bucket.transactions });
+      continue;
+    }
+    for (const transaction of bucket.transactions) {
+      const amount = amountOf(transaction);
+      if (!amount) continue;
+      out.push({ amount, transactions: [transaction] });
+    }
+  }
+  return out;
+}
+
+function cvSummarize(transactions, amountOf, categoriesById) {
+  if (categoriesById) {
+    const [entradasSide, saidasSide] = cvNatureBreakdown(transactions, amountOf, categoriesById);
+    return {
+      entradas: entradasSide.total,
+      saidas: saidasSide.total,
+      recebimentos: entradasSide.count,
+      pagamentos: saidasSide.count,
+    };
+  }
   let entradas = 0;
   let saidas = 0;
   let recebimentos = 0;
@@ -144,19 +206,26 @@ function cvSummarize(transactions, amountOf) {
   return { entradas, saidas, recebimentos, pagamentos };
 }
 
-function cvBuildSeries({ transactions, accounts, movements, from, to, granularity, amountOf }) {
+function cvBuildSeries({ transactions, accounts, movements, from, to, granularity, amountOf, categoriesById = null }) {
   const buckets = cvBucketsBetween(from, to, granularity);
   const balances = cvBalancesAt(accounts, movements, to);
   const cashIds = new Set(balances.keys());
   const byKey = new Map(buckets.map((b) => [b.key, { entradas: 0, saidas: 0, bankNet: 0 }]));
+  const txsByBucket = new Map(buckets.map((b) => [b.key, []]));
 
   for (const t of transactions) {
     if (t.date < from || t.date > to) continue;
-    const row = byKey.get(cvBucketKeyFor(t.date, granularity));
+    const key = cvBucketKeyFor(t.date, granularity);
+    const list = txsByBucket.get(key);
+    if (list) list.push(t);
+  }
+  for (const [key, list] of txsByBucket) {
+    const row = byKey.get(key);
     if (!row) continue;
-    const amount = amountOf(t);
-    if (amount > 0) row.entradas += amount;
-    else if (amount < 0) row.saidas += -amount;
+    for (const contribution of cvSignedContributions(list, amountOf, categoriesById)) {
+      if (contribution.amount > 0) row.entradas += contribution.amount;
+      else if (contribution.amount < 0) row.saidas += -contribution.amount;
+    }
   }
   for (const m of movements) {
     if (!m.accountId || !cashIds.has(m.accountId) || m.date < from || m.date > to) continue;
@@ -181,30 +250,74 @@ function cvBuildSeries({ transactions, accounts, movements, from, to, granularit
   return rows;
 }
 
-function cvNatureBreakdown(transactions, amountOf) {
-  const sides = [
-    { side: "entrada", label: "Entradas", total: 0, count: 0, clusters: new Map() },
-    { side: "saida", label: "Saídas", total: 0, count: 0, clusters: new Map() },
-  ];
+function cvNatureBreakdown(transactions, amountOf, categoriesById) {
+  const entrada = { side: "entrada", label: "Entradas", total: 0, count: 0, clusters: new Map() };
+  const saida = { side: "saida", label: "Saídas", total: 0, count: 0, clusters: new Map() };
+
+  const addCluster = (side, meta, absTotal, rows) => {
+    if (!rows.length) return;
+    // Com conciliação, total zero some. Sem ela, mantém o comportamento do
+    // principal: lançamento classificado com saldo zero continua na lista.
+    if (!absTotal && meta.conciliacao) return;
+    const cluster = side.clusters.get(meta.key) ?? {
+      label: meta.label,
+      total: 0,
+      count: 0,
+      transactions: [],
+      conciliacao: meta.conciliacao,
+      classificationId: meta.id,
+    };
+    cluster.total = cvRoundMoney(cluster.total + absTotal);
+    cluster.count += rows.length;
+    cluster.transactions.push(...rows);
+    side.clusters.set(meta.key, cluster);
+    side.total = cvRoundMoney(side.total + absTotal);
+    side.count += rows.length;
+  };
+
+  // Buckets com efetivo ≠ 0 (inclui conciliação).
+  const seen = new Set();
+  for (const bucket of cvBuildClassificationBuckets(transactions, amountOf, categoriesById)) {
+    seen.add(bucket.key);
+    if (bucket.conciliacao) {
+      const net = cvRoundMoney(bucket.net);
+      if (net === 0) continue;
+      addCluster(net > 0 ? entrada : saida, bucket, Math.abs(net), bucket.transactions);
+      continue;
+    }
+    const positives = [];
+    const negatives = [];
+    let posTotal = 0;
+    let negTotal = 0;
+    for (const transaction of bucket.transactions) {
+      const amount = amountOf(transaction);
+      if (amount > 0) {
+        positives.push(transaction);
+        posTotal = cvRoundMoney(posTotal + amount);
+      } else if (amount < 0) {
+        negatives.push(transaction);
+        negTotal = cvRoundMoney(negTotal + Math.abs(amount));
+      }
+    }
+    addCluster(entrada, bucket, posTotal, positives);
+    addCluster(saida, bucket, negTotal, negatives);
+  }
+
+  // Comportamento do principal: classificado com efetivo zero ainda aparece,
+  // usando o amount bruto só para decidir o lado — e nunca entra em conciliação.
   for (const t of transactions) {
     const amount = Number(amountOf(t)) || 0;
+    if (amount) continue;
     const label = (t.cluster_label ?? "").trim();
-    // Categoria sem lançamento não entra. Lançamento classificado com saldo
-    // zero continua na lista. Sem rótulo e sem valor não cria linha.
-    if (!label && !amount) continue;
-    const direction = amount !== 0 ? amount : Number(t.amount) || 0;
-    const side = direction > 0 ? sides[0] : sides[1];
-    const shown = label || "Sem classificação";
-    const key = shown.toLocaleLowerCase("pt-BR");
-    const cluster = side.clusters.get(key) ?? { label: shown, total: 0, count: 0, transactions: [] };
-    cluster.total += Math.abs(amount);
-    cluster.count += 1;
-    cluster.transactions.push(t);
-    side.clusters.set(key, cluster);
-    side.total += Math.abs(amount);
-    side.count += 1;
+    if (!label) continue;
+    const meta = cvClassificationMeta(t, categoriesById);
+    if (meta.conciliacao || seen.has(meta.key)) continue;
+    const direction = Number(t.amount) || 0;
+    if (!direction) continue;
+    addCluster(direction > 0 ? entrada : saida, meta, 0, [t]);
   }
-  return sides.map((s) => ({
+
+  return [entrada, saida].map((s) => ({
     side: s.side,
     label: s.label,
     total: s.total,
@@ -512,6 +625,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
         console.warn("Fluxo de caixa: títulos do ERP indisponíveis", err);
         return new Map();
       }),
+      ofLoadClassificationCategories(session.orgId, { forceClusters: true }),
     ]);
   } catch (err) {
     if (ofIsStaleRender("cashflowView", generation)) return;
@@ -526,6 +640,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
   const accounts = cvCashAccounts(data.accounts);
   const movements = cvMovements(data);
   const periodTx = data.transactions.filter((t) => t.date >= from && t.date <= to);
+  const categoriesById = new Map((_ofClusterCategories || []).map((c) => [c.id, c]));
   const series = cvBuildSeries({
     transactions: periodTx,
     accounts,
@@ -534,6 +649,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
     to,
     granularity,
     amountOf: ofEffectiveAmount,
+    categoriesById,
   });
 
   _cvState = {
@@ -546,6 +662,7 @@ window.paintCashflowView = async function paintCashflowView(session) {
     periodTx,
     series,
     titlesByTx,
+    categoriesById,
     bankByAccount: ofBuildBankNameByAccountId(data.accounts, data.pluggyItemsById),
     nameByDocument: cvNamesByDocument(data.transactions, cvIsPayroll),
   };
@@ -586,9 +703,10 @@ function cvRenderDetail() {
   }
 
   const transactions = cvTransactionsInRange();
-  cvRenderCards(transactions);
+  const categoriesById = _cvState.categoriesById || null;
+  cvRenderCards(transactions, categoriesById);
   cvRenderBanks(transactions);
-  cvRenderNature(transactions);
+  cvRenderNature(transactions, categoriesById);
   cvRenderCounterparties(transactions);
 }
 
@@ -596,12 +714,12 @@ function cvMoney(value) {
   return ofFormatCurrency(value, "BRL");
 }
 
-function cvRenderCards(transactions) {
+function cvRenderCards(transactions, categoriesById) {
   const el = document.getElementById("cvCards");
   if (!el) return;
 
   const { from, to } = cvRange();
-  const totals = cvSummarize(transactions, ofEffectiveAmount);
+  const totals = cvSummarize(transactions, ofEffectiveAmount, categoriesById);
   const inicial = cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, cvAddDays(from, -1)));
   const final = cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, to));
   const outros = final - inicial - (totals.entradas - totals.saidas);
@@ -846,10 +964,10 @@ function cvTxListHtml(entries, { showPartial = false, sign = 1 } = {}) {
     </div>`;
 }
 
-function cvRenderNature(transactions) {
+function cvRenderNature(transactions, categoriesById) {
   const el = document.getElementById("cvNature");
   if (!el) return;
-  const sides = cvNatureBreakdown(transactions, ofEffectiveAmount).map((side) => ({
+  const sides = cvNatureBreakdown(transactions, ofEffectiveAmount, categoriesById).map((side) => ({
     ...side,
     clusters: side.clusters.filter((cluster) => cluster.count > 0),
   }));
@@ -880,9 +998,12 @@ function cvRenderNature(transactions) {
                   .sort((a, b) => Math.abs(ofEffectiveAmount(b)) - Math.abs(ofEffectiveAmount(a)))
                   .map((t) => ({ transaction: t }))
               ));
+              const conciliaTag = cluster.conciliacao
+                ? ` <span class="cs" title="Conciliado: exibe o saldo líquido desta classificação">(líquido)</span>`
+                : "";
               return `
                 <div class="cv-row cv-l2 cv-click" role="button" tabindex="0" aria-expanded="${open}" data-cv-toggle="${ofEscapeHtml(key)}">
-                  <span><span class="cv-caret"></span>${ofEscapeHtml(cluster.label)} <span class="cs">(${cluster.count})</span></span>
+                  <span><span class="cv-caret"></span>${ofEscapeHtml(cluster.label)}${conciliaTag} <span class="cs">(${cluster.count})</span></span>
                   <span class="cv-share"><i style="width:${(share * 100).toFixed(1)}%"></i><b>${(share * 100).toFixed(1).replace(".", ",")}%</b></span>
                   <span class="cv-num">${cvMoney(sign * cluster.total)}</span>
                 </div>

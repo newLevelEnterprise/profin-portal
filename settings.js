@@ -1838,6 +1838,7 @@ function renderClusterCategories() {
       <th style="text-align:left;width:100px">Código</th>
       <th style="text-align:left">Nome do cluster</th>
       <th style="text-align:left">Cluster pai</th>
+      <th style="text-align:left;width:120px">Conciliação</th>
       <th style="width:60px"></th>
     </tr></thead>
     <tbody>
@@ -1846,6 +1847,12 @@ function renderClusterCategories() {
           <td style="font-size:12px;color:var(--ink2)">${escapeHtml(c.code || "—")}</td>
           <td style="font-weight:600">${escapeHtml(c.name)}</td>
           <td style="font-size:12px;color:var(--muted)">${c.parent_cluster_id ? escapeHtml(parentNameById.get(c.parent_cluster_id) || "—") : "—"}</td>
+          <td style="font-size:12px">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer" title="Compensa positivos e negativos desta classificação">
+              <input type="checkbox" ${c.conciliacao ? "checked" : ""} onchange="toggleClusterConciliacao('${c.id}', this.checked)" />
+              <span style="color:var(--muted)">${c.conciliacao ? "Líquido" : "Separado"}</span>
+            </label>
+          </td>
           <td>
             <div style="display:flex;gap:2px;justify-content:flex-end">
               <button class="btn-link" style="font-size:12px" onclick="openClusterCategoryModal('${c.id}')">Editar</button>
@@ -1886,10 +1893,34 @@ function openClusterCategoryModal(id) {
   document.getElementById("ccatSortOrder").value = c?.sort_order ?? 99;
   populateClusterParentOptions(c?.id || null);
   document.getElementById("ccatParentId").value = c?.parent_cluster_id || "";
+  document.getElementById("ccatConciliacao").checked = Boolean(c?.conciliacao);
   document.getElementById("ccatError").textContent = "";
   document.getElementById("ccatModalTitle").textContent = id ? "Editar cluster" : "Adicionar cluster";
   document.getElementById("ccatModalRoot").style.display = "flex";
 }
+
+async function toggleClusterConciliacao(id, enabled) {
+  const row = _clusterCategories.find((c) => c.id === id);
+  if (!row) return;
+  const previous = Boolean(row.conciliacao);
+  row.conciliacao = Boolean(enabled);
+  renderClusterCategories();
+  const { data, error } = await supabaseClient
+    .from("cluster_categories")
+    .update({ conciliacao: Boolean(enabled) })
+    .eq("id", id)
+    .select("*")
+    .single();
+  if (error) {
+    row.conciliacao = previous;
+    renderClusterCategories();
+    alert("Erro ao atualizar conciliação: " + error.message);
+    return;
+  }
+  _clusterCategories = _clusterCategories.map((c) => (c.id === id ? data : c));
+  renderClusterCategories();
+}
+window.toggleClusterConciliacao = toggleClusterConciliacao;
 
 async function deleteClusterCategory(id, name) {
   if (!confirm(`Apagar o cluster "${name}"? Regras de fornecedor que apontam para ele mantêm o nome, mas perdem o vínculo.`)) return;
@@ -2038,6 +2069,7 @@ function initClusterCategoryEditor(session) {
     const code = document.getElementById("ccatCode").value.trim() || null;
     const sort_order = parseInt(document.getElementById("ccatSortOrder").value, 10) || 99;
     const parent_cluster_id = document.getElementById("ccatParentId").value || null;
+    const conciliacao = Boolean(document.getElementById("ccatConciliacao").checked);
     const errEl = document.getElementById("ccatError");
     const btn = document.getElementById("ccatSubmit");
 
@@ -2048,7 +2080,7 @@ function initClusterCategoryEditor(session) {
     btn.textContent = "Salvando…";
 
     try {
-      const payload = { org_id: session.orgId, name, code, sort_order, parent_cluster_id };
+      const payload = { org_id: session.orgId, name, code, sort_order, parent_cluster_id, conciliacao };
       let row;
       if (id) {
         const { data, error } = await supabaseClient
