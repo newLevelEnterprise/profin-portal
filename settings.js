@@ -279,7 +279,7 @@ async function connectPluggy(session, integration, btn) {
         }
 
         try {
-          await invokePluggySync(savedItem, session);
+          await invokePluggySync(savedItem, session, "connect");
           triggerAutoClassifyAfterSync(session);
         } catch (syncErr) {
           console.warn("Conexão salva, mas a sincronização inicial falhou:", syncErr);
@@ -387,12 +387,15 @@ async function triggerAutoClassifyAfterSync(session) {
   }
 }
 
-async function invokePluggySync(item, session) {
+async function invokePluggySync(item, session, action = "connect") {
   if (!item?.pluggy_item_id) {
     throw new Error("Item Pluggy sem pluggy_item_id.");
   }
 
+  // Clientes não disparam PATCH. Apenas importação inicial (connect) ou
+  // reimportação GET (import) após conectar/renovar consentimento.
   return await invokeEdgeFunctionDetailed("pluggy-sync-item", {
+    action,
     itemId: item.pluggy_item_id,
     pluggyItemId: item.pluggy_item_id,
     pluggy_item_id: item.pluggy_item_id,
@@ -405,127 +408,76 @@ async function invokePluggySync(item, session) {
 }
 
 
-async function syncSinglePluggyConnection(session, item, btn) {
+async function reconnectPluggyItem(session, integration, item, btn) {
   const originalText = btn.textContent;
 
   try {
     btn.disabled = true;
-    btn.textContent = "Sincronizando...";
+    btn.textContent = "Abrindo Pluggy...";
 
-    const result = await invokePluggySync(item, session);
-    triggerAutoClassifyAfterSync(session);
-
-    console.log("Resultado da sincronização Pluggy:", result);
-
-    const accountsCount =
-      result?.accountsSynced ??
-      result?.accounts_count ??
-      result?.accounts?.length ??
-      0;
-
-    const transactionsCount =
-      result?.transactionsSynced ??
-      result?.transactions_count ??
-      result?.transactions?.length ??
-      0;
-
-    const status = String(result?.status || "").toLowerCase();
-
-    const transactionErrors = Array.isArray(result?.transactionErrors)
-      ? result.transactionErrors
-      : [];
-
-    const rawWarnings = Array.isArray(result?.warnings)
-      ? result.warnings.filter(Boolean).map((warning) => String(warning))
-      : [];
-
-    const itemUpdateError = result?.itemUpdateError
-      ? String(result.itemUpdateError)
-      : "";
-
-    const isPluggyUpdateFrequencyLimit =
-      itemUpdateError.includes("CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY") ||
-      itemUpdateError.includes("allowed at most every 1 hours") ||
-      rawWarnings.some((warning) =>
-        warning.includes("CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY") ||
-        warning.includes("allowed at most every 1 hours")
-      );
-
-    const warnings = rawWarnings.filter((warning) => {
-      if (
-        warning.includes("CLIENT_IS_UPDATING_BEFORE_ALLOWED_FREQUENCY") ||
-        warning.includes("allowed at most every 1 hours") ||
-        warning.includes("Atualização remota Pluggy:")
-      ) {
-        return false;
-      }
-
-      if (
-        isPluggyUpdateFrequencyLimit &&
-        warning.includes("A atualização remota do item Pluggy não foi disparada")
-      ) {
-        return false;
-      }
-
-      return true;
+    const { data, error } = await supabaseClient.functions.invoke("pluggy-connect-token", {
+      body: { itemId: item.pluggy_item_id },
     });
 
-    const infoMessages = [];
-
-    if (isPluggyUpdateFrequencyLimit) {
-      infoMessages.push(
-        "A Pluggy permite atualizar remotamente esta conexão no máximo 1 vez por hora. A sincronização local foi concluída usando os dados disponíveis."
-      );
-    } else {
-      if (result?.itemUpdateStarted === false) {
-        warnings.push("A atualização remota do item Pluggy não foi disparada.");
-      }
-
-      if (itemUpdateError) {
-        warnings.push(`Atualização remota Pluggy: ${itemUpdateError}`);
-      }
+    if (error || !data?.accessToken) {
+      alert("Não foi possível iniciar a renovação do consentimento.");
+      return;
     }
 
-    if (
-      transactionErrors.length > 0 &&
-      !warnings.some((warning) => warning.toLowerCase().includes("transa"))
-    ) {
-      warnings.push("Uma ou mais contas tiveram erro ao sincronizar transações.");
+    if (typeof PluggyConnect === "undefined") {
+      alert("SDK da Pluggy não foi carregado.");
+      return;
     }
 
-    const isPartial =
-      status === "partial_success" ||
-      result?.partialSuccess === true ||
-      transactionErrors.length > 0;
+    const pluggyConnect = new PluggyConnect({
+      connectToken: data.accessToken,
+      updateItem: item.pluggy_item_id,
+      includeSandbox: false,
+      language: "pt",
+      countries: ["BR"],
+      products: ["ACCOUNTS", "TRANSACTIONS", "CREDIT_CARDS", "INVESTMENTS"],
+      onSuccess: async (itemData) => {
+        const remoteItem = itemData?.item || itemData;
+        await supabaseClient
+          .from("pluggy_items")
+          .update({
+            status: remoteItem?.status || item.status,
+            execution_status: remoteItem?.executionStatus || item.execution_status,
+            raw: remoteItem || item.raw,
+            disconnected_at: null,
+            sync_status: "idle",
+            sync_error: null,
+            sync_suspended_until: null,
+            sync_suspend_reason: null,
+            sync_attempts: 0,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", item.id);
 
-    const hasRealWarnings = warnings.length > 0;
+        try {
+          await invokePluggySync(item, session, "import");
+          triggerAutoClassifyAfterSync(session);
+        } catch (syncErr) {
+          console.warn("Consentimento renovado, importação inicial falhou:", syncErr);
+        }
 
-    const title = isPartial
-      ? "Conexão sincronizada parcialmente."
-      : hasRealWarnings
-        ? "Conexão sincronizada com aviso."
-        : "Conexão sincronizada com sucesso.";
+        alert("Consentimento renovado com sucesso.");
+        await paintIntegrations(session);
+      },
+      onError: (err) => {
+        alert(err?.message || "Não foi possível renovar o consentimento.");
+      },
+      onClose: async () => {
+        btn.disabled = false;
+        btn.textContent = originalText;
+        await paintIntegrations(session);
+      },
+    });
 
-    const warningMessage = hasRealWarnings
-      ? `\n\nAvisos:\n- ${warnings.join("\n- ")}`
-      : "";
-
-    const infoMessage = infoMessages.length > 0
-      ? `\n\nObservação:\n- ${infoMessages.join("\n- ")}`
-      : "";
-
-    alert(
-      `${title}\n\nContas: ${accountsCount}\nTransações: ${transactionsCount}${warningMessage}${infoMessage}`
-    );
-
-    await paintIntegrations(session);
+    pluggyConnect.init();
   } catch (err) {
-    console.error("Erro ao sincronizar conexão Pluggy:", err);
-
-    const message = err?.message || "Não foi possível sincronizar esta conexão Pluggy.";
-
-    alert(`Não foi possível sincronizar esta conexão Pluggy.\n\nDetalhe: ${message}`);
-  } finally {
+    console.error("Erro ao renovar consentimento Pluggy:", err);
+    alert(err?.message || "Não foi possível renovar o consentimento.");
     btn.disabled = false;
     btn.textContent = originalText;
   }
@@ -589,6 +541,11 @@ async function loadPluggyConnections(session, integrationId) {
         status,
         execution_status,
         last_sync_at,
+        last_bank_update_success_at,
+        last_import_at,
+        last_pluggy_updated_at,
+        sync_status,
+        sync_error,
         updated_at,
         created_at,
         raw
@@ -628,11 +585,14 @@ async function loadPluggyConnections(session, integrationId) {
             ? formatPluggyStatus(item.execution_status)
             : null;
 
-          const lastSyncDate = item.last_sync_at || item.updated_at;
-
-          const updatedAt = lastSyncDate
-            ? new Date(lastSyncDate).toLocaleString("pt-BR")
-            : "Ainda não sincronizado";
+          const bankUpdatedAt = item.last_bank_update_success_at || item.last_pluggy_updated_at;
+          const importAt = item.last_import_at || item.last_sync_at;
+          const updatedAt = bankUpdatedAt
+            ? new Date(bankUpdatedAt).toLocaleString("pt-BR")
+            : "Aguardando atualização bancária";
+          const importedAtLabel = importAt
+            ? new Date(importAt).toLocaleString("pt-BR")
+            : "Ainda não importado";
 
           const diagnosis = getPluggyDiagnosis(item);
           const isError = diagnosis?.severity === "error";
@@ -701,17 +661,20 @@ async function loadPluggyConnections(session, integrationId) {
               : ""
             }
 
+                <div class="cs" style="margin-bottom:4px">
+                  Última atualização bancária: ${escapeHtml(updatedAt)}
+                </div>
                 <div class="cs">
-                  Última atualização: ${escapeHtml(updatedAt)}
+                  Última importação: ${escapeHtml(importedAtLabel)}
                 </div>
 
                 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
                   <button
                     type="button"
-                    class="btn-secondary pluggy-sync-one"
+                    class="btn-secondary pluggy-reconnect-one"
                     data-db-item-id="${escapeHtml(item.id)}"
                   >
-                    Sincronizar
+                    Renovar consentimento
                   </button>
 
                   <button
@@ -730,7 +693,7 @@ async function loadPluggyConnections(session, integrationId) {
       </div>
     `;
 
-    container.querySelectorAll(".pluggy-sync-one").forEach((btn) => {
+    container.querySelectorAll(".pluggy-reconnect-one").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const dbItemId = btn.dataset.dbItemId;
         const item = activeItems.find((row) => String(row.id) === String(dbItemId));
@@ -740,7 +703,13 @@ async function loadPluggyConnections(session, integrationId) {
           return;
         }
 
-        await syncSinglePluggyConnection(session, item, btn);
+        const { data: integrations } = await supabaseClient
+          .from("integrations")
+          .select("*")
+          .eq("id", integrationId)
+          .maybeSingle();
+
+        await reconnectPluggyItem(session, integrations || { id: integrationId }, item, btn);
       });
     });
 
@@ -818,7 +787,7 @@ const PLUGGY_DIAGNOSIS = {
     severity: "warn",
     title: "Token não confirmado a tempo",
     detail:
-      "O banco pediu confirmação (token ou app) e o prazo expirou. Os dados param de atualizar até uma nova sincronização ser concluída. Clique em Sincronizar e confirme no app do banco assim que a notificação chegar.",
+      "O banco pediu confirmação (token ou app) e o prazo expirou. Os dados param de atualizar até uma nova sincronização ser concluída. Clique em Renovar consentimento e confirme no app do banco assim que a notificação chegar.",
   },
   WAITING_USER_INPUT: {
     severity: "warn",
@@ -966,13 +935,6 @@ async function paintIntegrations(session) {
                   Conectar nova conta
                 </button>
 
-                <button
-                  type="button"
-                  class="btn-secondary pluggy-sync-all"
-                  data-id="${escapeHtml(it.id)}"
-                >
-                  Sincronizar todas
-                </button>
               </div>
             `
           : erp
@@ -1052,12 +1014,6 @@ async function paintIntegrations(session) {
       }
 
       await paintIntegrations(session);
-    });
-  });
-
-  document.querySelectorAll(".pluggy-sync-all").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      await syncIntegrations(session, ["open_finance"], btn);
     });
   });
 
