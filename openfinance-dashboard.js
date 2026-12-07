@@ -471,11 +471,40 @@ async function ofFetchLatestIntegrationSyncAt(session) {
   return latestSyncAt;
 }
 
+// Timestamp of the transaction snapshot currently feeding the UI (IndexedDB
+// or the fetch that just completed). The discreet sync label in the topbar
+// reads this so it reflects the data on screen, not a parallel server probe.
+let _ofLocalDataSyncAt = null;
+
+function ofSetLocalDataSyncAt(value) {
+  _ofLocalDataSyncAt = value || null;
+}
+
+function ofPaintLocalSyncStatus() {
+  const statusText = document.getElementById("dashboardSyncStatusText");
+  const statusWrap = document.getElementById("dashboardSyncStatus");
+  if (!statusText) return;
+
+  statusText.textContent = ofFormatRelativeSyncTime(_ofLocalDataSyncAt);
+  statusText.title = _ofLocalDataSyncAt
+    ? `Última sincronização dos dados: ${new Date(_ofLocalDataSyncAt).toLocaleString("pt-BR")}`
+    : "Nenhuma sincronização encontrada";
+
+  if (statusWrap) statusWrap.title = statusText.title;
+}
+
 async function ofUpdateDashboardSyncStatus(session) {
   const statusText = document.getElementById("dashboardSyncStatusText");
   const statusWrap = document.getElementById("dashboardSyncStatus");
 
   if (!statusText || !session?.orgId) return;
+
+  // Prefer what the UI is already showing — never flash "Verificando…" over
+  // a usable local snapshot just to re-query the server fingerprint.
+  if (_ofLocalDataSyncAt) {
+    ofPaintLocalSyncStatus();
+    return;
+  }
 
   try {
     statusText.textContent = "Verificando sincronização...";
@@ -486,15 +515,8 @@ async function ofUpdateDashboardSyncStatus(session) {
     ]);
 
     const latestSyncAt = ofGetNewestDate(openFinanceSyncAt, integrationSyncAt);
-
-    statusText.textContent = ofFormatRelativeSyncTime(latestSyncAt);
-    statusText.title = latestSyncAt
-      ? `Última sincronização: ${new Date(latestSyncAt).toLocaleString("pt-BR")}`
-      : "Nenhuma sincronização encontrada";
-
-    if (statusWrap) {
-      statusWrap.title = statusText.title;
-    }
+    ofSetLocalDataSyncAt(latestSyncAt);
+    ofPaintLocalSyncStatus();
   } catch (err) {
     console.warn("Erro ao atualizar status de sincronização:", err);
     statusText.textContent = "Status de sincronização indisponível";
@@ -1200,12 +1222,12 @@ async function ofFetchPluggyItems(orgId, pluggyItemIds) {
 }
 
 // ── Persisted snapshot (IndexedDB) ──────────────────────────────────────────
-// Survives full page reloads/navigations (unlike the in-memory cache below),
-// so reopening the dashboard after closing it doesn't redo the full fetch +
-// classification pass either — it's what lets "abrir o painel" show the
-// same static view instantly instead of always reloading. IndexedDB (not
-// localStorage) because a large org's classified transaction set can run
-// several MB, past what localStorage's ~5-10MB per-origin quota can hold.
+// Survives full page reloads/navigations (unlike the in-memory cache below).
+// Cache-first: a usable local snapshot is returned immediately so the UI can
+// paint without waiting for a full re-download. Freshness is a separate
+// concern — the existing "Atualizar" path (and ofInvalidateAllTxCache) remains
+// the contingency that forces a full refetch. IndexedDB (not localStorage)
+// because a large org's transaction set can run several MB.
 const OF_SNAPSHOT_DB_NAME = "profin_of_snapshot";
 const OF_SNAPSHOT_STORE = "snapshots";
 
@@ -1222,6 +1244,33 @@ const OF_SNAPSHOT_STORE = "snapshots";
 // descarta o snapshot antigo e força uma busca.
 const OF_SNAPSHOT_SHAPE = 6;
 
+function ofSnapshotStorageKey(session) {
+  if (!session?.id || !session?.orgId) return null;
+  return `${session.id}::${session.orgId}`;
+}
+
+function ofIsUsableSnapshot(snapshot, session) {
+  if (!snapshot || snapshot.shape !== OF_SNAPSHOT_SHAPE) return false;
+  if (!session?.id || !session?.orgId) return false;
+  if (!Array.isArray(snapshot.transactions) || !Array.isArray(snapshot.accounts)) return false;
+  if (!Array.isArray(snapshot.pluggyItems)) return false;
+  // Isolation: reject another user's or another org's payload even if the
+  // storage key somehow collided or a legacy org-only entry was reused.
+  if (snapshot.userId && snapshot.userId !== session.id) return false;
+  if (snapshot.orgId && snapshot.orgId !== session.orgId) return false;
+  return true;
+}
+
+function ofDataFromSnapshot(snapshot) {
+  return {
+    accounts: snapshot.accounts,
+    accountsById: new Map(snapshot.accounts.map((a) => [ofGetAccountId(a), a])),
+    pluggyItems: snapshot.pluggyItems,
+    pluggyItemsById: new Map(snapshot.pluggyItems.map((item) => [item.pluggy_item_id, item])),
+    transactions: snapshot.transactions,
+  };
+}
+
 function ofOpenSnapshotDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(OF_SNAPSHOT_DB_NAME, 1);
@@ -1235,16 +1284,14 @@ function ofOpenSnapshotDb() {
   });
 }
 
-async function ofLoadPersistedSnapshot(orgId) {
+async function ofLoadPersistedSnapshot(storageKey) {
+  if (!storageKey) return null;
   try {
     const db = await ofOpenSnapshotDb();
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(OF_SNAPSHOT_STORE, "readonly");
-      const req = tx.objectStore(OF_SNAPSHOT_STORE).get(orgId);
-      req.onsuccess = () => {
-        const snapshot = req.result || null;
-        resolve(snapshot && snapshot.shape === OF_SNAPSHOT_SHAPE ? snapshot : null);
-      };
+      const req = tx.objectStore(OF_SNAPSHOT_STORE).get(storageKey);
+      req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
   } catch (err) {
@@ -1253,12 +1300,36 @@ async function ofLoadPersistedSnapshot(orgId) {
   }
 }
 
-async function ofSavePersistedSnapshot(orgId, snapshot) {
+async function ofLoadPersistedSnapshotForSession(session) {
+  const key = ofSnapshotStorageKey(session);
+  if (!key) return null;
+
+  const scoped = await ofLoadPersistedSnapshot(key);
+  if (ofIsUsableSnapshot(scoped, session)) return scoped;
+
+  // Legacy entries were keyed by orgId alone. Reuse once if the payload still
+  // matches this session, then rewrite under the user+org key.
+  const legacy = await ofLoadPersistedSnapshot(session.orgId);
+  if (!ofIsUsableSnapshot(legacy, session)) return null;
+
+  const migrated = {
+    ...legacy,
+    userId: session.id,
+    orgId: session.orgId,
+    shape: OF_SNAPSHOT_SHAPE,
+  };
+  ofSavePersistedSnapshot(key, migrated);
+  ofClearPersistedSnapshot(session.orgId);
+  return migrated;
+}
+
+async function ofSavePersistedSnapshot(storageKey, snapshot) {
+  if (!storageKey) return;
   try {
     const db = await ofOpenSnapshotDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(OF_SNAPSHOT_STORE, "readwrite");
-      tx.objectStore(OF_SNAPSHOT_STORE).put(snapshot, orgId);
+      tx.objectStore(OF_SNAPSHOT_STORE).put(snapshot, storageKey);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -1269,18 +1340,26 @@ async function ofSavePersistedSnapshot(orgId, snapshot) {
   }
 }
 
-async function ofClearPersistedSnapshot(orgId) {
+async function ofClearPersistedSnapshot(storageKey) {
+  if (!storageKey) return;
   try {
     const db = await ofOpenSnapshotDb();
     await new Promise((resolve, reject) => {
       const tx = db.transaction(OF_SNAPSHOT_STORE, "readwrite");
-      tx.objectStore(OF_SNAPSHOT_STORE).delete(orgId);
+      tx.objectStore(OF_SNAPSHOT_STORE).delete(storageKey);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch (err) {
     console.warn("Não foi possível limpar snapshot local:", err);
   }
+}
+
+async function ofClearPersistedSnapshotForSession(session) {
+  const key = ofSnapshotStorageKey(session);
+  if (key) await ofClearPersistedSnapshot(key);
+  // Also drop a legacy org-only entry so a later login cannot revive it.
+  if (session?.orgId) await ofClearPersistedSnapshot(session.orgId);
 }
 
 // Fetches + normalizes the regular load window (OF_TX_LOAD_*) once per page
@@ -1291,19 +1370,12 @@ async function ofClearPersistedSnapshot(orgId) {
 // client-side, so switching tabs or changing the date filter never re-hits
 // the network.
 //
-// On a cold in-memory cache (fresh page load), it first checks the
-// persisted IndexedDB snapshot from a previous visit: if that snapshot's
-// `lastSyncAt` fingerprint still matches the real "most recent sync/edit"
-// timestamp read from the DB (a handful of cheap indexed row lookups, not
-// the full paginated transaction fetch), nothing actually changed since
-// the snapshot was taken, so it's used as-is with zero fetch/reclassify
-// cost. Only ofInvalidateAllTxCache() (after a classification run, a
-// manual edit, a group/ungroup) or the "Atualizar" button forces a real
-// refetch within the same tab; a genuinely new sync bumps `updated_at` on
-// the affected rows regardless of which tab/page triggered it, so the
-// fingerprint check catches that on the next load even from a fresh tab.
-let _ofAllTxCache = null;   // { orgId, promise } — dados da organização inteira
-let _ofScopedCache = null;  // { orgId, viewId, data } — os mesmos dados já recortados
+// Cache-first on a cold in-memory cache: a validated IndexedDB snapshot for
+// this user+org is returned immediately. Fingerprint mismatch no longer blocks
+// the first paint — ofInvalidateAllTxCache() / "Atualizar" remain the paths
+// that force a full refetch. First access (no snapshot) still downloads.
+let _ofAllTxCache = null;   // { orgId, userId, promise }
+let _ofScopedCache = null;  // { orgId, userId, viewId, data }
 
 // Guards against two render passes racing on the same DOM: a slow first
 // load (cold cache) can still be awaiting ofGetAllClassifiedTransactions
@@ -1348,6 +1420,13 @@ function ofInvalidateAllTxCache(orgId) {
   // O recorte é derivado do cache principal; deixá-lo para trás serviria dado
   // velho depois de uma sincronização ou de uma reclassificação.
   _ofScopedCache = null;
+  ofSetLocalDataSyncAt(null);
+
+  const session = window.__lastOrgSession;
+  if (session?.orgId && (!orgId || session.orgId === orgId)) {
+    ofClearPersistedSnapshotForSession(session);
+    return;
+  }
   if (orgId) ofClearPersistedSnapshot(orgId);
 }
 
@@ -1360,28 +1439,30 @@ async function ofGetLatestSyncFingerprint(session) {
 }
 
 // A busca regular cobre o ano de carga (OF_TX_LOAD_*) e é cacheada por
-// organização. O recorte de visão/período é aplicado DEPOIS, sobre o resultado:
-// assim uma busca serve todas as visões, trocar de recorte não refaz
-// round-trip, e o snapshot no IndexedDB continua válido seja qual for a visão.
+// usuário+organização. O recorte de visão/período é aplicado DEPOIS: assim uma
+// busca serve todas as visões, trocar de período não refaz round-trip, e o
+// snapshot no IndexedDB continua válido seja qual for a visão escolhida.
 async function ofLoadOrgWideData(session) {
-  if (_ofAllTxCache && _ofAllTxCache.orgId === session.orgId) {
+  if (
+    _ofAllTxCache &&
+    _ofAllTxCache.orgId === session.orgId &&
+    _ofAllTxCache.userId === session.id
+  ) {
     return _ofAllTxCache.promise;
   }
 
   const promise = (async () => {
-    const latestSyncAt = await ofGetLatestSyncFingerprint(session);
-
-    const snapshot = await ofLoadPersistedSnapshot(session.orgId);
-    if (snapshot && snapshot.lastSyncAt === latestSyncAt) {
-      return {
-        accounts: snapshot.accounts,
-        accountsById: new Map(snapshot.accounts.map((a) => [ofGetAccountId(a), a])),
-        pluggyItems: snapshot.pluggyItems,
-        pluggyItemsById: new Map(snapshot.pluggyItems.map((item) => [item.pluggy_item_id, item])),
-        transactions: snapshot.transactions,
-      };
+    // Cache-first: validated local data paints immediately. Do not await the
+    // server fingerprint before deciding — that was what kept the UI empty
+    // while a full re-download ran after every sync bump.
+    const snapshot = await ofLoadPersistedSnapshotForSession(session);
+    if (snapshot) {
+      ofSetLocalDataSyncAt(snapshot.lastSyncAt);
+      ofPaintLocalSyncStatus();
+      return ofDataFromSnapshot(snapshot);
     }
 
+    const latestSyncAt = await ofGetLatestSyncFingerprint(session);
     const accounts = await ofFetchAccounts(session.orgId);
     const pluggyItemIds = [
       ...new Set(accounts.map((account) => account.pluggy_item_id).filter(Boolean)),
@@ -1396,12 +1477,22 @@ async function ofLoadOrgWideData(session) {
     );
     const transactions = ofClassifyTransactions(rawTransactions, accountsById);
 
-    ofSavePersistedSnapshot(session.orgId, { shape: OF_SNAPSHOT_SHAPE, lastSyncAt: latestSyncAt, accounts, pluggyItems, transactions });
+    ofSavePersistedSnapshot(ofSnapshotStorageKey(session), {
+      shape: OF_SNAPSHOT_SHAPE,
+      userId: session.id,
+      orgId: session.orgId,
+      lastSyncAt: latestSyncAt,
+      accounts,
+      pluggyItems,
+      transactions,
+    });
+    ofSetLocalDataSyncAt(latestSyncAt);
+    ofPaintLocalSyncStatus();
 
     return { accounts, accountsById, pluggyItems, pluggyItemsById, transactions };
   })();
 
-  _ofAllTxCache = { orgId: session.orgId, promise };
+  _ofAllTxCache = { orgId: session.orgId, userId: session.id, promise };
   // A failed fetch shouldn't poison the cache forever — let the next caller retry.
   promise.catch(() => {
     if (_ofAllTxCache?.promise === promise) _ofAllTxCache = null;
@@ -1449,12 +1540,17 @@ async function ofGetAllClassifiedTransactions(session) {
     ),
   };
 
-  if (_ofScopedCache && _ofScopedCache.orgId === session.orgId && _ofScopedCache.viewId === viewId) {
+  if (
+    _ofScopedCache &&
+    _ofScopedCache.orgId === session.orgId &&
+    _ofScopedCache.userId === session.id &&
+    _ofScopedCache.viewId === viewId
+  ) {
     return _ofScopedCache.data;
   }
 
   const scoped = ofApplyViewScope(data, allowedItemIdsForScope(scope, data.pluggyItems));
-  _ofScopedCache = { orgId: session.orgId, viewId, data: scoped };
+  _ofScopedCache = { orgId: session.orgId, userId: session.id, viewId, data: scoped };
   return scoped;
 }
 
@@ -4868,7 +4964,8 @@ async function ofOnRefreshButtonClick() {
 
     _ofAllTxCache = null;
     _ofScopedCache = null;
-    await ofClearPersistedSnapshot(session.orgId);
+    ofSetLocalDataSyncAt(null);
+    await ofClearPersistedSnapshotForSession(session);
     await ofRefreshOpenFinanceActiveTab();
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "Atualizar"; }
