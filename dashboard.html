@@ -457,7 +457,7 @@
     <script src="platform.js?v=20260927-1"></script>
     <script src="chat-widget.js"></script>
     <script src="xlsx-writer.js?v=1"></script>
-    <script src="openfinance-dashboard.js?v=20261207-5"></script>
+    <script src="openfinance-dashboard.js?v=20261207-6"></script>
     <script src="cashflow-view.js?v=20261207-1"></script>
     <script>
       (async function () {
@@ -485,6 +485,12 @@
         const cashTab = document.getElementById("cvTab");
         if (cashTab && !cashTab.hidden && typeof goTab === "function") {
           await goTab(4, cashTab);
+        }
+
+        // Sync incremental automático enquanto o painel estiver aberto
+        // (intervalo + retorno à aba). Não consulta a Pluggy no browser.
+        if (typeof ofStartAutoIncrementalSync === "function") {
+          ofStartAutoIncrementalSync(session);
         }
 
         // A classificação segue mesmo com a aba Open Finance fora da tela.

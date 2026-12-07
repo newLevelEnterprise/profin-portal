@@ -475,20 +475,34 @@ async function ofFetchLatestIntegrationSyncAt(session) {
 // or the fetch that just completed). The discreet sync label in the topbar
 // reads this so it reflects the data on screen, not a parallel server probe.
 let _ofLocalDataSyncAt = null;
+let _ofSyncStatusRevertTimer = null;
 
 function ofSetLocalDataSyncAt(value) {
   _ofLocalDataSyncAt = value || null;
 }
 
-function ofPaintLocalSyncStatus() {
+function ofPaintLocalSyncStatus(options = {}) {
   const statusText = document.getElementById("dashboardSyncStatusText");
   const statusWrap = document.getElementById("dashboardSyncStatus");
   if (!statusText) return;
 
-  statusText.textContent = ofFormatRelativeSyncTime(_ofLocalDataSyncAt);
-  statusText.title = _ofLocalDataSyncAt
-    ? `Última sincronização dos dados: ${new Date(_ofLocalDataSyncAt).toLocaleString("pt-BR")}`
-    : "Nenhuma sincronização encontrada";
+  if (_ofSyncStatusRevertTimer) {
+    clearTimeout(_ofSyncStatusRevertTimer);
+    _ofSyncStatusRevertTimer = null;
+  }
+
+  if (options.updatedJustNow) {
+    statusText.textContent = "Dados atualizados";
+    statusText.title = _ofLocalDataSyncAt
+      ? `Atualizado em ${new Date(_ofLocalDataSyncAt).toLocaleString("pt-BR")}`
+      : "Dados atualizados";
+    _ofSyncStatusRevertTimer = setTimeout(() => ofPaintLocalSyncStatus(), 8000);
+  } else {
+    statusText.textContent = ofFormatRelativeSyncTime(_ofLocalDataSyncAt);
+    statusText.title = _ofLocalDataSyncAt
+      ? `Última sincronização dos dados: ${new Date(_ofLocalDataSyncAt).toLocaleString("pt-BR")}`
+      : "Nenhuma sincronização encontrada";
+  }
 
   if (statusWrap) statusWrap.title = statusText.title;
 }
@@ -1371,6 +1385,13 @@ async function ofBuildFullSnapshotPayload(session, latestSyncAt) {
   };
 }
 
+function ofAccountsBalanceSignature(accounts) {
+  return (accounts || [])
+    .map((account) => `${ofGetAccountId(account)}:${Number(account?.balance || 0)}`)
+    .sort()
+    .join("|");
+}
+
 async function ofApplyIncrementalSync(session, snapshot) {
   const previousCheckpoint = ofSnapshotCheckpoint(snapshot);
   const [accounts, changes, rulesRevision, latestSyncAt] = await Promise.all([
@@ -1386,6 +1407,23 @@ async function ofApplyIncrementalSync(session, snapshot) {
   const pluggyItems = await ofFetchPluggyItems(session.orgId, pluggyItemIds);
   const accountsById = new Map(accounts.map((account) => [ofGetAccountId(account), account]));
 
+  const rulesChanged = Boolean(rulesRevision && rulesRevision !== snapshot.rulesRevision);
+  const accountsChanged =
+    ofAccountsBalanceSignature(accounts) !== ofAccountsBalanceSignature(snapshot.accounts);
+  const txChanged = (changes || []).length > 0;
+  const changed = txChanged || accountsChanged || rulesChanged;
+
+  if (!changed) {
+    // Nothing new — keep the durable snapshot untouched and report no UI refresh.
+    ofSetLocalDataSyncAt(snapshot.lastSyncAt || snapshot.checkpointAt || latestSyncAt);
+    ofPaintLocalSyncStatus();
+    return {
+      data: ofDataFromSnapshot(snapshot),
+      changed: false,
+      changeCount: 0,
+    };
+  }
+
   const mergedRaw = ofMergeTransactionCache(snapshot.transactions, changes);
   const transactions = ofClassifyTransactions(mergedRaw, accountsById);
   const nextCheckpoint = ofCheckpointAfterChanges(previousCheckpoint, changes);
@@ -1396,7 +1434,7 @@ async function ofApplyIncrementalSync(session, snapshot) {
       ? nextCheckpoint.id
       : previousCheckpoint.id;
 
-  if (rulesRevision && rulesRevision !== snapshot.rulesRevision) {
+  if (rulesChanged) {
     _ofNatureCategories = null;
     _ofClusterCategories = null;
     _ofSupplierRules = null;
@@ -1406,7 +1444,7 @@ async function ofApplyIncrementalSync(session, snapshot) {
     shape: OF_SNAPSHOT_SHAPE,
     userId: session.id,
     orgId: session.orgId,
-    lastSyncAt: ofIsoOrNull(latestSyncAt) || checkpointAt,
+    lastSyncAt: ofIsoOrNull(latestSyncAt) || checkpointAt || new Date().toISOString(),
     checkpointAt,
     checkpointId,
     rulesRevision: rulesRevision || snapshot.rulesRevision || null,
@@ -1435,9 +1473,96 @@ async function ofApplyIncrementalSync(session, snapshot) {
   ofAssertTransactionCacheParity(session.orgId, transactions).catch(() => {});
 
   ofSetLocalDataSyncAt(nextSnapshot.lastSyncAt);
-  ofPaintLocalSyncStatus();
+  ofPaintLocalSyncStatus({ updatedJustNow: true });
 
-  return ofDataFromSnapshot(nextSnapshot);
+  return {
+    data: ofDataFromSnapshot(nextSnapshot),
+    changed: true,
+    changeCount: (changes || []).length,
+  };
+}
+
+// ── Automatic incremental sync (panel open) ─────────────────────────────────
+// Cache paints first; Supabase deltas run in the background. One in-flight
+// sync at a time. Poll every 5 minutes while visible, and again when the user
+// returns to the tab. Failures keep the last valid snapshot on screen.
+const OF_AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+let _ofIncrementalSyncInFlight = null;
+let _ofAutoSyncTimer = null;
+let _ofAutoSyncVisibilityBound = false;
+
+async function ofRequestIncrementalSync(session, { reason = "manual", refreshUi = true } = {}) {
+  if (!session?.id || !session?.orgId) return null;
+
+  if (_ofIncrementalSyncInFlight) {
+    return _ofIncrementalSyncInFlight;
+  }
+
+  _ofIncrementalSyncInFlight = (async () => {
+    try {
+      const snapshot = await ofLoadPersistedSnapshotForSession(session);
+      if (!snapshot) return { changed: false, changeCount: 0, skipped: "no-snapshot" };
+
+      const result = await ofApplyIncrementalSync(session, snapshot);
+      _ofAllTxCache = {
+        orgId: session.orgId,
+        userId: session.id,
+        promise: Promise.resolve(result.data),
+      };
+      _ofScopedCache = null;
+
+      if (result.changed && refreshUi) {
+        await ofRefreshOpenFinanceActiveTab();
+        ofPaintLocalSyncStatus({ updatedJustNow: true });
+      }
+
+      return result;
+    } catch (err) {
+      // Keep whatever is already painted / stored locally.
+      console.warn(`Sync incremental (${reason}) falhou; mantendo dados locais:`, err);
+      ofPaintLocalSyncStatus();
+      return { changed: false, changeCount: 0, error: err };
+    } finally {
+      _ofIncrementalSyncInFlight = null;
+    }
+  })();
+
+  return _ofIncrementalSyncInFlight;
+}
+
+function ofOnVisibilityIncrementalSync() {
+  if (document.visibilityState !== "visible") return;
+  const session = window.__lastOrgSession;
+  if (!session) return;
+  ofRequestIncrementalSync(session, { reason: "visible", refreshUi: true });
+}
+
+function ofStopAutoIncrementalSync() {
+  if (_ofAutoSyncTimer) {
+    clearInterval(_ofAutoSyncTimer);
+    _ofAutoSyncTimer = null;
+  }
+  if (_ofAutoSyncVisibilityBound) {
+    document.removeEventListener("visibilitychange", ofOnVisibilityIncrementalSync);
+    _ofAutoSyncVisibilityBound = false;
+  }
+}
+
+function ofStartAutoIncrementalSync(session) {
+  if (!session?.id || !session?.orgId) return;
+  ofStopAutoIncrementalSync();
+
+  _ofAutoSyncTimer = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    const active = window.__lastOrgSession;
+    if (!active?.id || active.id !== session.id || active.orgId !== session.orgId) return;
+    ofRequestIncrementalSync(active, { reason: "interval", refreshUi: true });
+  }, OF_AUTO_SYNC_INTERVAL_MS);
+
+  if (!_ofAutoSyncVisibilityBound) {
+    document.addEventListener("visibilitychange", ofOnVisibilityIncrementalSync);
+    _ofAutoSyncVisibilityBound = true;
+  }
 }
 
 // The same bank account can arrive as more than one row: a single Pluggy item
@@ -1791,8 +1916,9 @@ async function ofGetLatestSyncFingerprint(session) {
 }
 
 // A busca regular cobre o ano de carga (OF_TX_LOAD_*) e é cacheada por
-// usuário+organização. Com snapshot local: sync incremental (só deltas).
-// Sem snapshot: download completo uma vez. Trocar período não refaz rede.
+// usuário+organização. Com snapshot local: pinta na hora e sincroniza em
+// background. Sem snapshot: download completo uma vez. Trocar período não
+// refaz rede. O polling automático (5 min / foco da aba) reusa o mesmo mutex.
 async function ofLoadOrgWideData(session) {
   if (
     _ofAllTxCache &&
@@ -1805,16 +1931,12 @@ async function ofLoadOrgWideData(session) {
   const promise = (async () => {
     const snapshot = await ofLoadPersistedSnapshotForSession(session);
     if (snapshot) {
-      // Paint path uses whatever incremental returns. On failure, keep serving
-      // the last durable snapshot rather than blocking the UI on a full reload.
-      try {
-        return await ofApplyIncrementalSync(session, snapshot);
-      } catch (err) {
-        console.warn("Sync incremental falhou; usando snapshot local:", err);
-        ofSetLocalDataSyncAt(snapshot.lastSyncAt || snapshot.checkpointAt || null);
-        ofPaintLocalSyncStatus();
-        return ofDataFromSnapshot(snapshot);
-      }
+      // Show durable local data immediately — never block first paint on the
+      // network. Background incremental sync updates the UI if anything changed.
+      ofSetLocalDataSyncAt(snapshot.lastSyncAt || snapshot.checkpointAt || null);
+      ofPaintLocalSyncStatus();
+      ofRequestIncrementalSync(session, { reason: "load", refreshUi: true });
+      return ofDataFromSnapshot(snapshot);
     }
 
     const latestSyncAt = await ofGetLatestSyncFingerprint(session);
@@ -6076,6 +6198,8 @@ window.paintOpenFinanceClusterDistribution = paintOpenFinanceClusterDistribution
 window.paintResultadosHistoricos = paintResultadosHistoricos;
 window.ofClassifyTransactions = ofClassifyTransactions;
 window.ofRefreshOpenFinanceActiveTab = ofRefreshOpenFinanceActiveTab;
+window.ofStartAutoIncrementalSync = ofStartAutoIncrementalSync;
+window.ofRequestIncrementalSync = ofRequestIncrementalSync;
 
 ofSetupDateFilters();
 
