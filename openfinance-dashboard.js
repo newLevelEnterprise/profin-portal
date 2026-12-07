@@ -962,9 +962,18 @@ const OF_TX_COLUMNS = [
   "payment_method_label",
 ].join(",");
 
+// Regular dashboard load window. Opening/closing balances walk backward from
+// the live `pluggy_accounts.balance` by subtracting movements dated after the
+// cutoff (see ofComputeAccountsAsOf / cvBalancesAt). For periods inside 2026
+// that walk-back only needs every 2026 movement in memory — older rows remain
+// in the database and are simply not downloaded on this path. Do not widen
+// this without re-checking balance math.
+const OF_TX_LOAD_FROM = "2026-01-01";
+const OF_TX_LOAD_TO = "2026-12-31";
+
 function ofMonthWindows(from, to) {
-  const start = from || "2020-01-01";
-  const end = to || ofToDateInputValue(new Date());
+  const start = from || OF_TX_LOAD_FROM;
+  const end = to || OF_TX_LOAD_TO;
   const windows = [];
   let cursor = new Date(`${start}T00:00:00.000Z`);
   const endDate = new Date(`${end}T00:00:00.000Z`);
@@ -1052,7 +1061,7 @@ async function ofFetchTransactionsRange(orgId, from, to) {
 async function ofFetchAllTransactions(orgId, from, to) {
   // Large Open Finance histories time out on a single unbounded count/range.
   // Month windows keep each request under the statement timeout while still
-  // returning the full org-wide set the dashboard caches.
+  // returning the year window the dashboard caches (see OF_TX_LOAD_*).
   const spanDays = from && to
     ? Math.max(0, (Date.parse(to) - Date.parse(from)) / 86400000)
     : Number.POSITIVE_INFINITY;
@@ -1274,13 +1283,13 @@ async function ofClearPersistedSnapshot(orgId) {
   }
 }
 
-// Fetches + classifies EVERY transaction for the org exactly once per page
+// Fetches + normalizes the regular load window (OF_TX_LOAD_*) once per page
 // load and caches the in-flight/result promise in memory. Every Visão
 // Geral / Open Finance / Projeção / Orçado paint function reads from this
-// instead of independently re-fetching and re-classifying the same rows.
-// Every consumer filters this cached, unbounded array down to whatever date
-// range is currently selected client-side, so switching tabs or changing
-// the date filter never re-hits the network.
+// instead of independently re-fetching the same rows. Every consumer filters
+// this cached array down to whatever date range is currently selected
+// client-side, so switching tabs or changing the date filter never re-hits
+// the network.
 //
 // On a cold in-memory cache (fresh page load), it first checks the
 // persisted IndexedDB snapshot from a previous visit: if that snapshot's
@@ -1350,10 +1359,10 @@ async function ofGetLatestSyncFingerprint(session) {
   return ofGetNewestDate(openFinanceSyncAt, integrationSyncAt);
 }
 
-// A busca continua sendo da organização inteira e cacheada por organização.
-// O recorte é aplicado DEPOIS, sobre o resultado: assim uma busca serve todas
-// as visões, trocar de recorte não refaz round-trip, e o snapshot no IndexedDB
-// continua válido seja qual for a visão escolhida.
+// A busca regular cobre o ano de carga (OF_TX_LOAD_*) e é cacheada por
+// organização. O recorte de visão/período é aplicado DEPOIS, sobre o resultado:
+// assim uma busca serve todas as visões, trocar de recorte não refaz
+// round-trip, e o snapshot no IndexedDB continua válido seja qual for a visão.
 async function ofLoadOrgWideData(session) {
   if (_ofAllTxCache && _ofAllTxCache.orgId === session.orgId) {
     return _ofAllTxCache.promise;
@@ -1380,7 +1389,11 @@ async function ofLoadOrgWideData(session) {
     const pluggyItems = await ofFetchPluggyItems(session.orgId, pluggyItemIds);
     const pluggyItemsById = new Map(pluggyItems.map((item) => [item.pluggy_item_id, item]));
     const accountsById = new Map(accounts.map((account) => [ofGetAccountId(account), account]));
-    const rawTransactions = await ofFetchAllTransactions(session.orgId, null, null);
+    const rawTransactions = await ofFetchAllTransactions(
+      session.orgId,
+      OF_TX_LOAD_FROM,
+      OF_TX_LOAD_TO
+    );
     const transactions = ofClassifyTransactions(rawTransactions, accountsById);
 
     ofSavePersistedSnapshot(session.orgId, { shape: OF_SNAPSHOT_SHAPE, lastSyncAt: latestSyncAt, accounts, pluggyItems, transactions });
