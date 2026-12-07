@@ -333,9 +333,15 @@ Deno.serve(async (req: Request) => {
     }
 
     let persistFailures = 0;
+    const classifiedAt = new Date().toISOString();
     for (const [id, patch] of patchById.entries()) {
       try {
-        const { error: updateErr } = await supabase.from("pluggy_transactions").update(patch).eq("id", id);
+        // updated_at must move so the dashboard's incremental IndexedDB sync
+        // picks up classification changes without a full-year redownload.
+        const { error: updateErr } = await supabase
+          .from("pluggy_transactions")
+          .update({ ...patch, updated_at: classifiedAt })
+          .eq("id", id);
         if (updateErr) throw updateErr;
       } catch (updateErr) {
         persistFailures++;
