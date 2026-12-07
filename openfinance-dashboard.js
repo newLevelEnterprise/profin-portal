@@ -982,7 +982,15 @@ const OF_TX_COLUMNS = [
   "counterparty_document",
   "counterparty_document_type",
   "payment_method_label",
+  // Needed for incremental cache sync (watermark + soft-delete merge).
+  "updated_at",
+  "deleted_at",
+  "cluster_classified_at",
+  "nature_classified_at",
 ].join(",");
+
+const OF_TX_DELTA_PAGE_SIZE = 1000;
+const OF_TX_DELTA_MAX_PAGES = 200;
 
 // Regular dashboard load window. Opening/closing balances walk backward from
 // the live `pluggy_accounts.balance` by subtracting movements dated after the
@@ -1098,6 +1106,338 @@ async function ofFetchAllTransactions(orgId, from, to) {
     rows.push(...batch);
   }
   return rows;
+}
+
+// ── Incremental cache sync ──────────────────────────────────────────────────
+// After the first full 2026 download, subsequent loads only pull rows that
+// changed since the persisted checkpoint (updated_at / id keyset), plus a
+// safety net on classification timestamps that historically did not bump
+// updated_at. Soft-deleted rows arrive in the delta and are removed from the
+// active cache. The checkpoint advances only after IndexedDB persistence
+// succeeds, so a failed write retries the same window next time.
+
+function ofIsoOrNull(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function ofCompareWatermark(aAt, aId, bAt, bId) {
+  if (!aAt && !bAt) return 0;
+  if (!aAt) return -1;
+  if (!bAt) return 1;
+  if (aAt < bAt) return -1;
+  if (aAt > bAt) return 1;
+  const left = String(aId || "");
+  const right = String(bId || "");
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function ofMaxWatermark(currentAt, currentId, rowAt, rowId) {
+  if (!rowAt) return { at: currentAt, id: currentId };
+  if (ofCompareWatermark(currentAt, currentId, rowAt, rowId) < 0) {
+    return { at: rowAt, id: rowId || null };
+  }
+  return { at: currentAt, id: currentId };
+}
+
+function ofSnapshotCheckpoint(snapshot) {
+  const at =
+    ofIsoOrNull(snapshot?.checkpointAt) ||
+    ofIsoOrNull(snapshot?.lastSyncAt) ||
+    "1970-01-01T00:00:00.000Z";
+  return {
+    at,
+    id: snapshot?.checkpointId || null,
+  };
+}
+
+async function ofFetchTransactionDeltaByColumn(orgId, timeColumn, sinceAt, sinceId) {
+  const rows = [];
+  let cursorAt = ofIsoOrNull(sinceAt) || "1970-01-01T00:00:00.000Z";
+  let cursorId = sinceId || "00000000-0000-0000-0000-000000000000";
+
+  for (let page = 0; page < OF_TX_DELTA_MAX_PAGES; page += 1) {
+    // (time > cursor) OR (time = cursor AND id > cursorId) — total order, no gaps.
+    // Timestamps are quoted: unquoted ISO values break on the ':' characters.
+    const orFilter =
+      `${timeColumn}.gt."${cursorAt}",` +
+      `and(${timeColumn}.eq."${cursorAt}",id.gt.${cursorId})`;
+
+    let lastError = null;
+    let data = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const response = await supabaseClient
+        .from("pluggy_transactions")
+        .select(OF_TX_COLUMNS)
+        .eq("org_id", orgId)
+        .gte("date", OF_TX_LOAD_FROM)
+        .lte("date", OF_TX_LOAD_TO)
+        .or(orFilter)
+        .order(timeColumn, { ascending: true, nullsFirst: false })
+        .order("id", { ascending: true })
+        .limit(OF_TX_DELTA_PAGE_SIZE);
+      if (!response.error) {
+        data = response.data || [];
+        lastError = null;
+        break;
+      }
+      lastError = response.error;
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+    if (lastError) throw lastError;
+    if (!data.length) break;
+
+    rows.push(...data);
+    const last = data[data.length - 1];
+    cursorAt = ofIsoOrNull(last?.[timeColumn]) || cursorAt;
+    cursorId = last?.id || cursorId;
+    if (data.length < OF_TX_DELTA_PAGE_SIZE) break;
+  }
+
+  return rows;
+}
+
+async function ofFetchTransactionChangesSince(orgId, checkpoint) {
+  const sinceAt = checkpoint.at;
+  const sinceId = checkpoint.id;
+
+  // updated_at is the primary watermark. Classification timestamps are a
+  // safety net for writers that historically updated cashflow_*/cluster_*
+  // without bumping updated_at.
+  const [byUpdated, byCashflow, byCluster, byNature] = await Promise.all([
+    ofFetchTransactionDeltaByColumn(orgId, "updated_at", sinceAt, sinceId),
+    ofFetchTransactionDeltaByColumn(orgId, "cashflow_computed_at", sinceAt, null),
+    ofFetchTransactionDeltaByColumn(orgId, "cluster_classified_at", sinceAt, null),
+    ofFetchTransactionDeltaByColumn(orgId, "nature_classified_at", sinceAt, null),
+  ]);
+
+  const byId = new Map();
+  for (const row of [...byUpdated, ...byCashflow, ...byCluster, ...byNature]) {
+    if (!row?.id) continue;
+    const previous = byId.get(row.id);
+    if (!previous) {
+      byId.set(row.id, row);
+      continue;
+    }
+    // Keep the freshest payload when the same id arrives from multiple streams.
+    if (ofCompareWatermark(previous.updated_at, previous.id, row.updated_at, row.id) <= 0) {
+      byId.set(row.id, row);
+    }
+  }
+  return [...byId.values()];
+}
+
+function ofMergeTransactionCache(existing, changes) {
+  const byId = new Map();
+  for (const row of existing || []) {
+    if (row?.id) byId.set(row.id, row);
+  }
+
+  for (const row of changes || []) {
+    if (!row?.id) continue;
+    const date = String(row.date || "").slice(0, 10);
+    const outOfWindow = !date || date < OF_TX_LOAD_FROM || date > OF_TX_LOAD_TO;
+    if (row.deleted_at || outOfWindow) {
+      byId.delete(row.id);
+      continue;
+    }
+    byId.set(row.id, row);
+  }
+
+  return [...byId.values()];
+}
+
+function ofCheckpointAfterChanges(previousCheckpoint, changes) {
+  let at = previousCheckpoint.at;
+  let id = previousCheckpoint.id;
+  for (const row of changes || []) {
+    const marks = [
+      ofIsoOrNull(row.updated_at),
+      ofIsoOrNull(row.cashflow_computed_at),
+      ofIsoOrNull(row.cluster_classified_at),
+      ofIsoOrNull(row.nature_classified_at),
+      ofIsoOrNull(row.deleted_at),
+    ];
+    for (const mark of marks) {
+      const next = ofMaxWatermark(at, id, mark, row.id);
+      at = next.at;
+      id = next.id;
+    }
+  }
+  return { at, id };
+}
+
+async function ofFetchRulesRevision(orgId) {
+  const [{ data: ruleRows }, { count: clusterCount }, { count: natureCount }] = await Promise.all([
+    supabaseClient
+      .from("transaction_cluster_rules")
+      .select("updated_at")
+      .eq("org_id", orgId)
+      .order("updated_at", { ascending: false })
+      .limit(1),
+    supabaseClient
+      .from("cluster_categories")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", orgId),
+    supabaseClient
+      .from("nature_position_categories")
+      .select("id", { count: "exact", head: true })
+      .eq("org_id", orgId),
+  ]);
+
+  const rulesUpdatedAt = ruleRows?.[0]?.updated_at || null;
+  return `${rulesUpdatedAt || "none"}|c:${clusterCount || 0}|n:${natureCount || 0}`;
+}
+
+async function ofAssertTransactionCacheParity(orgId, transactions) {
+  const active = (transactions || []).filter((row) => !row.deleted_at);
+  const { count, error } = await supabaseClient
+    .from("pluggy_transactions")
+    .select("id", { count: "exact", head: true })
+    .eq("org_id", orgId)
+    .is("deleted_at", null)
+    .gte("date", OF_TX_LOAD_FROM)
+    .lte("date", OF_TX_LOAD_TO);
+
+  if (error) {
+    console.warn("Parity check skipped:", error);
+    return { ok: false, reason: error.message || String(error) };
+  }
+
+  const remoteCount = count || 0;
+  const localCount = active.length;
+  const localSum = active.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+
+  const { data: sample, error: sampleError } = await supabaseClient
+    .from("pluggy_transactions")
+    .select("amount")
+    .eq("org_id", orgId)
+    .is("deleted_at", null)
+    .gte("date", OF_TX_LOAD_FROM)
+    .lte("date", OF_TX_LOAD_TO);
+
+  // When the table is large PostgREST caps at 1000 without range loops; use
+  // an RPC-free approximate: compare counts strictly, and only compare sums
+  // when the remote page is complete.
+  let sumOk = true;
+  let remoteSum = null;
+  if (!sampleError && sample && remoteCount <= 1000) {
+    remoteSum = sample.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    sumOk = Math.abs(remoteSum - localSum) < 0.01;
+  }
+
+  const ok = remoteCount === localCount && sumOk;
+  if (!ok) {
+    console.warn("Cache/DB parity mismatch", {
+      remoteCount,
+      localCount,
+      remoteSum,
+      localSum: Math.round(localSum * 100) / 100,
+    });
+  }
+  return { ok, remoteCount, localCount, remoteSum, localSum };
+}
+
+async function ofBuildFullSnapshotPayload(session, latestSyncAt) {
+  const accounts = await ofFetchAccounts(session.orgId);
+  const pluggyItemIds = [
+    ...new Set(accounts.map((account) => account.pluggy_item_id).filter(Boolean)),
+  ];
+  const pluggyItems = await ofFetchPluggyItems(session.orgId, pluggyItemIds);
+  const accountsById = new Map(accounts.map((account) => [ofGetAccountId(account), account]));
+  const rawTransactions = await ofFetchAllTransactions(
+    session.orgId,
+    OF_TX_LOAD_FROM,
+    OF_TX_LOAD_TO
+  );
+  const transactions = ofClassifyTransactions(rawTransactions, accountsById);
+  const rulesRevision = await ofFetchRulesRevision(session.orgId).catch(() => null);
+  const checkpointAt = ofIsoOrNull(latestSyncAt) || new Date().toISOString();
+
+  return {
+    shape: OF_SNAPSHOT_SHAPE,
+    userId: session.id,
+    orgId: session.orgId,
+    lastSyncAt: checkpointAt,
+    checkpointAt,
+    checkpointId: null,
+    rulesRevision,
+    accounts,
+    pluggyItems,
+    transactions,
+  };
+}
+
+async function ofApplyIncrementalSync(session, snapshot) {
+  const previousCheckpoint = ofSnapshotCheckpoint(snapshot);
+  const [accounts, changes, rulesRevision, latestSyncAt] = await Promise.all([
+    ofFetchAccounts(session.orgId),
+    ofFetchTransactionChangesSince(session.orgId, previousCheckpoint),
+    ofFetchRulesRevision(session.orgId).catch(() => snapshot.rulesRevision || null),
+    ofGetLatestSyncFingerprint(session),
+  ]);
+
+  const pluggyItemIds = [
+    ...new Set(accounts.map((account) => account.pluggy_item_id).filter(Boolean)),
+  ];
+  const pluggyItems = await ofFetchPluggyItems(session.orgId, pluggyItemIds);
+  const accountsById = new Map(accounts.map((account) => [ofGetAccountId(account), account]));
+
+  const mergedRaw = ofMergeTransactionCache(snapshot.transactions, changes);
+  const transactions = ofClassifyTransactions(mergedRaw, accountsById);
+  const nextCheckpoint = ofCheckpointAfterChanges(previousCheckpoint, changes);
+  // Never move the watermark backwards; if nothing changed, keep previous.
+  const checkpointAt = nextCheckpoint.at || previousCheckpoint.at;
+  const checkpointId =
+    ofCompareWatermark(previousCheckpoint.at, previousCheckpoint.id, checkpointAt, nextCheckpoint.id) < 0
+      ? nextCheckpoint.id
+      : previousCheckpoint.id;
+
+  if (rulesRevision && rulesRevision !== snapshot.rulesRevision) {
+    _ofNatureCategories = null;
+    _ofClusterCategories = null;
+    _ofSupplierRules = null;
+  }
+
+  const nextSnapshot = {
+    shape: OF_SNAPSHOT_SHAPE,
+    userId: session.id,
+    orgId: session.orgId,
+    lastSyncAt: ofIsoOrNull(latestSyncAt) || checkpointAt,
+    checkpointAt,
+    checkpointId,
+    rulesRevision: rulesRevision || snapshot.rulesRevision || null,
+    accounts,
+    pluggyItems,
+    transactions,
+  };
+
+  // Checkpoint advances only after durable persistence succeeds.
+  const storageKey = ofSnapshotStorageKey(session);
+  const saved = await ofSavePersistedSnapshot(storageKey, nextSnapshot);
+  if (!saved) {
+    throw new Error("Falha ao persistir checkpoint incremental no IndexedDB");
+  }
+
+  // Re-read to confirm the write landed before trusting the new watermark.
+  const persisted = await ofLoadPersistedSnapshot(storageKey);
+  if (
+    !persisted ||
+    persisted.checkpointAt !== nextSnapshot.checkpointAt ||
+    (persisted.checkpointId || null) !== (nextSnapshot.checkpointId || null)
+  ) {
+    throw new Error("Checkpoint incremental não confirmado após gravação");
+  }
+
+  ofAssertTransactionCacheParity(session.orgId, transactions).catch(() => {});
+
+  ofSetLocalDataSyncAt(nextSnapshot.lastSyncAt);
+  ofPaintLocalSyncStatus();
+
+  return ofDataFromSnapshot(nextSnapshot);
 }
 
 // The same bank account can arrive as more than one row: a single Pluggy item
@@ -1242,7 +1582,11 @@ const OF_SNAPSHOT_STORE = "snapshots";
 // e reaproveitá-lo faria qualquer recorte específico devolver tela vazia — sem
 // erro nenhum, parecendo "não houve movimento no período". Subir a versão
 // descarta o snapshot antigo e força uma busca.
-const OF_SNAPSHOT_SHAPE = 6;
+// Shape 7: transactions carry updated_at/deleted_at (+ classification stamps)
+// so incremental merge and soft-delete handling work. Shape 6 snapshots are
+// still readable and upgraded in place on the next successful sync.
+const OF_SNAPSHOT_SHAPE = 7;
+const OF_SNAPSHOT_SHAPE_MIN = 6;
 
 function ofSnapshotStorageKey(session) {
   if (!session?.id || !session?.orgId) return null;
@@ -1250,7 +1594,9 @@ function ofSnapshotStorageKey(session) {
 }
 
 function ofIsUsableSnapshot(snapshot, session) {
-  if (!snapshot || snapshot.shape !== OF_SNAPSHOT_SHAPE) return false;
+  if (!snapshot || snapshot.shape < OF_SNAPSHOT_SHAPE_MIN || snapshot.shape > OF_SNAPSHOT_SHAPE) {
+    return false;
+  }
   if (!session?.id || !session?.orgId) return false;
   if (!Array.isArray(snapshot.transactions) || !Array.isArray(snapshot.accounts)) return false;
   if (!Array.isArray(snapshot.pluggyItems)) return false;
@@ -1324,7 +1670,7 @@ async function ofLoadPersistedSnapshotForSession(session) {
 }
 
 async function ofSavePersistedSnapshot(storageKey, snapshot) {
-  if (!storageKey) return;
+  if (!storageKey) return false;
   try {
     const db = await ofOpenSnapshotDb();
     await new Promise((resolve, reject) => {
@@ -1333,10 +1679,12 @@ async function ofSavePersistedSnapshot(storageKey, snapshot) {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    return true;
   } catch (err) {
     // A quota error or disabled storage just means the next load re-fetches
     // like before — the snapshot is a pure optimization, not load-bearing.
     console.warn("Não foi possível salvar snapshot local:", err);
+    return false;
   }
 }
 
@@ -1415,11 +1763,15 @@ function ofIsStaleRender(painter, generation) {
   return _ofRenderGenerations.get(painter) !== generation;
 }
 
-function ofInvalidateAllTxCache(orgId) {
+// Drop in-memory caches only. IndexedDB stays so the next load can incremental-
+// sync instead of redownloading the whole year.
+function ofInvalidateMemoryTxCache() {
   _ofAllTxCache = null;
-  // O recorte é derivado do cache principal; deixá-lo para trás serviria dado
-  // velho depois de uma sincronização ou de uma reclassificação.
   _ofScopedCache = null;
+}
+
+function ofInvalidateAllTxCache(orgId) {
+  ofInvalidateMemoryTxCache();
   ofSetLocalDataSyncAt(null);
 
   const session = window.__lastOrgSession;
@@ -1439,9 +1791,8 @@ async function ofGetLatestSyncFingerprint(session) {
 }
 
 // A busca regular cobre o ano de carga (OF_TX_LOAD_*) e é cacheada por
-// usuário+organização. O recorte de visão/período é aplicado DEPOIS: assim uma
-// busca serve todas as visões, trocar de período não refaz round-trip, e o
-// snapshot no IndexedDB continua válido seja qual for a visão escolhida.
+// usuário+organização. Com snapshot local: sync incremental (só deltas).
+// Sem snapshot: download completo uma vez. Trocar período não refaz rede.
 async function ofLoadOrgWideData(session) {
   if (
     _ofAllTxCache &&
@@ -1452,44 +1803,31 @@ async function ofLoadOrgWideData(session) {
   }
 
   const promise = (async () => {
-    // Cache-first: validated local data paints immediately. Do not await the
-    // server fingerprint before deciding — that was what kept the UI empty
-    // while a full re-download ran after every sync bump.
     const snapshot = await ofLoadPersistedSnapshotForSession(session);
     if (snapshot) {
-      ofSetLocalDataSyncAt(snapshot.lastSyncAt);
-      ofPaintLocalSyncStatus();
-      return ofDataFromSnapshot(snapshot);
+      // Paint path uses whatever incremental returns. On failure, keep serving
+      // the last durable snapshot rather than blocking the UI on a full reload.
+      try {
+        return await ofApplyIncrementalSync(session, snapshot);
+      } catch (err) {
+        console.warn("Sync incremental falhou; usando snapshot local:", err);
+        ofSetLocalDataSyncAt(snapshot.lastSyncAt || snapshot.checkpointAt || null);
+        ofPaintLocalSyncStatus();
+        return ofDataFromSnapshot(snapshot);
+      }
     }
 
     const latestSyncAt = await ofGetLatestSyncFingerprint(session);
-    const accounts = await ofFetchAccounts(session.orgId);
-    const pluggyItemIds = [
-      ...new Set(accounts.map((account) => account.pluggy_item_id).filter(Boolean)),
-    ];
-    const pluggyItems = await ofFetchPluggyItems(session.orgId, pluggyItemIds);
-    const pluggyItemsById = new Map(pluggyItems.map((item) => [item.pluggy_item_id, item]));
-    const accountsById = new Map(accounts.map((account) => [ofGetAccountId(account), account]));
-    const rawTransactions = await ofFetchAllTransactions(
-      session.orgId,
-      OF_TX_LOAD_FROM,
-      OF_TX_LOAD_TO
-    );
-    const transactions = ofClassifyTransactions(rawTransactions, accountsById);
-
-    ofSavePersistedSnapshot(ofSnapshotStorageKey(session), {
-      shape: OF_SNAPSHOT_SHAPE,
-      userId: session.id,
-      orgId: session.orgId,
-      lastSyncAt: latestSyncAt,
-      accounts,
-      pluggyItems,
-      transactions,
-    });
-    ofSetLocalDataSyncAt(latestSyncAt);
+    const payload = await ofBuildFullSnapshotPayload(session, latestSyncAt);
+    const saved = await ofSavePersistedSnapshot(ofSnapshotStorageKey(session), payload);
+    if (!saved) {
+      console.warn("Snapshot inicial não pôde ser gravado no IndexedDB");
+    }
+    ofSetLocalDataSyncAt(payload.lastSyncAt);
     ofPaintLocalSyncStatus();
+    ofAssertTransactionCacheParity(session.orgId, payload.transactions).catch(() => {});
 
-    return { accounts, accountsById, pluggyItems, pluggyItemsById, transactions };
+    return ofDataFromSnapshot(payload);
   })();
 
   _ofAllTxCache = { orgId: session.orgId, userId: session.id, promise };
@@ -5302,13 +5640,10 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
     } else {
       alert(summary);
     }
-    ofInvalidateAllTxCache(session.orgId);
-    // A silent background resume (see ofCheckClassificationJob) finishing
-    // mid-visit shouldn't yank a full org-wide refetch+reclassify out from
-    // under whatever the user is currently looking at — the invalidated
-    // cache already guarantees the NEXT natural trigger (tab switch, filter
-    // change, reopening later) shows fresh data. A manual run the user
-    // explicitly asked for should still show its results immediately.
+    ofInvalidateMemoryTxCache();
+    // A silent background resume finishing mid-visit shouldn't yank a full
+    // year redownload — memory is cleared so the next paint incremental-syncs
+    // from IndexedDB. A manual run still refreshes the active tab immediately.
     if (!silent) await ofRefreshOpenFinanceActiveTab();
   } catch (err) {
     console.warn("classify-transactions error:", err);
@@ -5323,8 +5658,8 @@ async function ofRunClassifyTransactions(mode, resumeCursor = null, resumeRunId 
       alert("Erro ao classificar transações: " + await ofExtractInvokeErrorDetail(err) + progressNote);
     }
     // Batches before the failure may still have written real changes — don't
-    // let the cache keep serving pre-classification data for those rows.
-    if (batches > 1) ofInvalidateAllTxCache(session.orgId);
+    // let the in-memory cache keep serving pre-classification data for those rows.
+    if (batches > 1) ofInvalidateMemoryTxCache();
     if (!silent) await ofRefreshOpenFinanceActiveTab();
   }
 }
@@ -5614,7 +5949,7 @@ async function ofSaveTxEdit() {
     }
 
     ofCloseTxEditModal();
-    ofInvalidateAllTxCache(window.__lastOrgSession?.orgId);
+    ofInvalidateMemoryTxCache();
     await ofRefreshOpenFinanceActiveTab();
   } catch (err) {
     console.warn("correct-transaction-classification error:", err);
@@ -5646,7 +5981,7 @@ async function ofGroupSelectedTransactions() {
 
     _ofSelectedTxIds.clear();
     _ofGroupSelectionModeActive = false;
-    ofInvalidateAllTxCache(session.orgId);
+    ofInvalidateMemoryTxCache();
     await ofRefreshOpenFinanceActiveTab();
   } catch (err) {
     console.warn("group-transactions error:", err);
@@ -5666,7 +6001,7 @@ async function ofUngroupTransactions(groupId) {
       body: { org_id: session.orgId, action: "ungroup", group_id: groupId },
     });
     if (error) throw error;
-    ofInvalidateAllTxCache(session.orgId);
+    ofInvalidateMemoryTxCache();
     await ofRefreshOpenFinanceActiveTab();
   } catch (err) {
     console.warn("group-transactions ungroup error:", err);
