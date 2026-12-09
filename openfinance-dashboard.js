@@ -1487,9 +1487,24 @@ async function ofApplyIncrementalSync(session, snapshot) {
 // sync at a time. Poll every 5 minutes while visible, and again when the user
 // returns to the tab. Failures keep the last valid snapshot on screen.
 const OF_AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const OF_FAST_SYNC_INTERVAL_MS = 30 * 1000;
 let _ofIncrementalSyncInFlight = null;
 let _ofAutoSyncTimer = null;
 let _ofAutoSyncVisibilityBound = false;
+let _ofFastSyncUntil = 0;
+let _ofParityRepairInFlight = false;
+
+async function ofRebuildFullSnapshot(session, { reason = "parity-repair" } = {}) {
+  const latestSyncAt = await ofGetLatestSyncFingerprint(session);
+  const payload = await ofBuildFullSnapshotPayload(session, latestSyncAt);
+  const storageKey = ofSnapshotStorageKey(session);
+  const saved = await ofSavePersistedSnapshot(storageKey, payload);
+  if (!saved) {
+    throw new Error(`Falha ao gravar snapshot completo (${reason})`);
+  }
+  ofSetLocalDataSyncAt(payload.lastSyncAt);
+  return ofDataFromSnapshot(payload);
+}
 
 async function ofRequestIncrementalSync(session, { reason = "manual", refreshUi = true } = {}) {
   if (!session?.id || !session?.orgId) return null;
@@ -1501,15 +1516,65 @@ async function ofRequestIncrementalSync(session, { reason = "manual", refreshUi 
   _ofIncrementalSyncInFlight = (async () => {
     try {
       const snapshot = await ofLoadPersistedSnapshotForSession(session);
-      if (!snapshot) return { changed: false, changeCount: 0, skipped: "no-snapshot" };
+      if (!snapshot) {
+        const data = await ofRebuildFullSnapshot(session, { reason: `${reason}-cold` });
+        _ofAllTxCache = {
+          orgId: session.orgId,
+          userId: session.id,
+          promise: Promise.resolve(data),
+        };
+        _ofScopedCache = null;
+        if (refreshUi) {
+          await ofRefreshOpenFinanceActiveTab();
+          ofPaintLocalSyncStatus({ updatedJustNow: true });
+        }
+        return { changed: true, changeCount: data.transactions.length, rebuilt: true };
+      }
 
-      const result = await ofApplyIncrementalSync(session, snapshot);
+      let result;
+      try {
+        result = await ofApplyIncrementalSync(session, snapshot);
+      } catch (firstErr) {
+        console.warn(`Sync incremental (${reason}) falhou; tentando novamente:`, firstErr);
+        await new Promise((r) => setTimeout(r, 500));
+        result = await ofApplyIncrementalSync(session, snapshot);
+      }
+
+      // Automatic recovery: if local cache diverges from DB counts, rebuild
+      // once without asking the user to clear IndexedDB or click Atualizar.
+      if (!_ofParityRepairInFlight) {
+        _ofParityRepairInFlight = true;
+        try {
+          const parity = await ofAssertTransactionCacheParity(
+            session.orgId,
+            result.data.transactions,
+          );
+          if (parity && parity.ok === false && parity.remoteCount != null) {
+            console.warn("Parity mismatch — reconstruindo snapshot automaticamente", parity);
+            const data = await ofRebuildFullSnapshot(session, { reason: `${reason}-parity` });
+            result = {
+              data,
+              changed: true,
+              changeCount: Math.abs((parity.remoteCount || 0) - (parity.localCount || 0)),
+              rebuilt: true,
+            };
+            _ofFastSyncUntil = Date.now() + 2 * 60 * 1000;
+          }
+        } finally {
+          _ofParityRepairInFlight = false;
+        }
+      }
+
       _ofAllTxCache = {
         orgId: session.orgId,
         userId: session.id,
         promise: Promise.resolve(result.data),
       };
       _ofScopedCache = null;
+
+      if (result.changed) {
+        _ofFastSyncUntil = Date.now() + 2 * 60 * 1000;
+      }
 
       if (result.changed && refreshUi) {
         await ofRefreshOpenFinanceActiveTab();
@@ -1518,10 +1583,26 @@ async function ofRequestIncrementalSync(session, { reason = "manual", refreshUi 
 
       return result;
     } catch (err) {
-      // Keep whatever is already painted / stored locally.
-      console.warn(`Sync incremental (${reason}) falhou; mantendo dados locais:`, err);
-      ofPaintLocalSyncStatus();
-      return { changed: false, changeCount: 0, error: err };
+      console.warn(`Sync incremental (${reason}) falhou; tentando rebuild completo:`, err);
+      try {
+        const data = await ofRebuildFullSnapshot(session, { reason: `${reason}-fallback` });
+        _ofAllTxCache = {
+          orgId: session.orgId,
+          userId: session.id,
+          promise: Promise.resolve(data),
+        };
+        _ofScopedCache = null;
+        _ofFastSyncUntil = Date.now() + 2 * 60 * 1000;
+        if (refreshUi) {
+          await ofRefreshOpenFinanceActiveTab();
+          ofPaintLocalSyncStatus({ updatedJustNow: true });
+        }
+        return { changed: true, changeCount: data.transactions.length, rebuilt: true };
+      } catch (rebuildErr) {
+        console.warn(`Rebuild completo (${reason}) também falhou:`, rebuildErr);
+        ofPaintLocalSyncStatus();
+        return { changed: false, changeCount: 0, error: rebuildErr };
+      }
     } finally {
       _ofIncrementalSyncInFlight = null;
     }
@@ -1539,7 +1620,7 @@ function ofOnVisibilityIncrementalSync() {
 
 function ofStopAutoIncrementalSync() {
   if (_ofAutoSyncTimer) {
-    clearInterval(_ofAutoSyncTimer);
+    clearTimeout(_ofAutoSyncTimer);
     _ofAutoSyncTimer = null;
   }
   if (_ofAutoSyncVisibilityBound) {
@@ -1552,12 +1633,21 @@ function ofStartAutoIncrementalSync(session) {
   if (!session?.id || !session?.orgId) return;
   ofStopAutoIncrementalSync();
 
-  _ofAutoSyncTimer = setInterval(() => {
-    if (document.visibilityState !== "visible") return;
-    const active = window.__lastOrgSession;
-    if (!active?.id || active.id !== session.id || active.orgId !== session.orgId) return;
-    ofRequestIncrementalSync(active, { reason: "interval", refreshUi: true });
-  }, OF_AUTO_SYNC_INTERVAL_MS);
+  const tick = () => {
+    if (document.visibilityState === "visible") {
+      const active = window.__lastOrgSession;
+      if (active?.id === session.id && active.orgId === session.orgId) {
+        ofRequestIncrementalSync(active, { reason: "interval", refreshUi: true });
+      }
+    }
+    const delay = Date.now() < _ofFastSyncUntil
+      ? OF_FAST_SYNC_INTERVAL_MS
+      : OF_AUTO_SYNC_INTERVAL_MS;
+    _ofAutoSyncTimer = setTimeout(tick, delay);
+  };
+  _ofAutoSyncTimer = setTimeout(tick, Date.now() < _ofFastSyncUntil
+    ? OF_FAST_SYNC_INTERVAL_MS
+    : OF_AUTO_SYNC_INTERVAL_MS);
 
   if (!_ofAutoSyncVisibilityBound) {
     document.addEventListener("visibilitychange", ofOnVisibilityIncrementalSync);
