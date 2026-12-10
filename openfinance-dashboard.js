@@ -796,15 +796,14 @@ function ofRenderOriginCell(transaction) {
 // already expects, so every existing caller of ofEffectiveAmount /
 // ofIsEffectiveTransaction keeps working unchanged.
 //
-// A row the server has not reached yet (cashflow_computed_at null) is treated
-// as normal movement and flagged via cashflow_pending. That is the same answer
-// the dashboard gave before any of this existed, and the banner driven by
-// ofCountPendingCashflow makes the state visible rather than presenting
-// possibly double-counted totals as final.
+// Rows without cashflow_computed_at stay visible in the ledger (gross amount)
+// but contribute 0 to definitive Entradas/Saídas/KPIs/charts until the backend
+// finishes cashflow. That prevents provisional values from looking reconciled.
 function ofClassifyTransactions(transactions, _accountsById) {
   return (transactions || []).map((transaction) => {
     const amount = Number(transaction.amount || 0);
     const ignored = transaction.cashflow_ignore === true;
+    const pending = transaction.cashflow_computed_at == null;
     const type = transaction.cashflow_type || "FCO";
 
     return {
@@ -813,10 +812,12 @@ function ofClassifyTransactions(transactions, _accountsById) {
       cashflow_label: (OF_CASHFLOW_TYPES[type] || OF_CASHFLOW_TYPES.FCO).label,
       cashflow_ignore: ignored,
       cashflow_ignore_reason: transaction.cashflow_ignore_reason ?? null,
-      cashflow_effective_amount: ignored ? 0 : Number(transaction.cashflow_effective_amount ?? amount),
+      cashflow_pending: pending,
+      cashflow_effective_amount: ignored || pending
+        ? 0
+        : Number(transaction.cashflow_effective_amount ?? amount),
       cashflow_original_amount: amount,
       cashflow_classification_source: transaction.cashflow_source ?? null,
-      cashflow_pending: transaction.cashflow_computed_at == null,
     };
   });
 }
@@ -825,11 +826,6 @@ function ofCountPendingCashflow(transactions) {
   return (transactions || []).reduce((n, t) => n + (t.cashflow_pending ? 1 : 0), 0);
 }
 
-// Transactions the scheduled pass hasn't classified yet are counted as normal
-// movement, which means an internal transfer between two of the org's own
-// accounts is currently being counted on both sides. That inflates entradas
-// and saídas, so it has to be stated rather than left for someone to discover
-// by reconciling against the bank.
 function ofRenderCashflowPendingBanner(transactions) {
   const slot = document.getElementById("ofCashflowPendingSlot");
   if (!slot) return;
@@ -843,9 +839,8 @@ function ofRenderCashflowPendingBanner(transactions) {
   }
 
   const message =
-    `${pending} transação(ões) deste período ainda não passaram pela classificação de fluxo de caixa. ` +
-    `Até lá, transferências entre suas próprias contas podem estar sendo contadas duas vezes em Entradas e Saídas. ` +
-    `A classificação roda automaticamente às 8h e 16h — clique em "Atualizar" para rodar agora.`;
+    `Totais provisórios: ${pending} lançamento(ões) do período ainda sem cashflow. ` +
+    `Os lançamentos continuam visíveis; Entradas/Saídas e KPIs só incluem o que já foi conciliado.`;
 
   if (existing) {
     existing.querySelector("[data-msg]").textContent = message;
@@ -865,6 +860,7 @@ function ofRenderCashflowPendingBanner(transactions) {
 
 function ofEffectiveAmount(transaction) {
   if (transaction?.cashflow_ignore) return 0;
+  if (transaction?.cashflow_pending || transaction?.cashflow_computed_at == null) return 0;
 
   if (transaction?.cashflow_effective_amount !== undefined) {
     return Number(transaction.cashflow_effective_amount || 0);
@@ -874,6 +870,7 @@ function ofEffectiveAmount(transaction) {
 }
 
 function ofIsEffectiveTransaction(transaction) {
+  if (transaction?.cashflow_pending || transaction?.cashflow_computed_at == null) return false;
   return !transaction?.cashflow_ignore && Number(ofEffectiveAmount(transaction)) !== 0;
 }
 
@@ -2914,7 +2911,10 @@ function ofRenderTransactions(transactions, accountsById, pluggyItemsById, optio
     } else {
       const effectiveCount = visibleTransactions.filter(ofIsEffectiveTransaction).length;
       const ignoredCount = visibleTransactions.filter((transaction) => transaction.cashflow_ignore).length;
-      transactionsSub.textContent = `${effectiveCount} efetiva(s) · ${ignoredCount} ignorada(s) no período`;
+      const pendingCount = visibleTransactions.filter((transaction) => transaction.cashflow_pending).length;
+      transactionsSub.textContent = pendingCount
+        ? `${effectiveCount} efetiva(s) · ${ignoredCount} ignorada(s) · ${pendingCount} pendente(s) no período`
+        : `${effectiveCount} efetiva(s) · ${ignoredCount} ignorada(s) no período`;
     }
   }
 
@@ -3035,7 +3035,7 @@ function ofRenderTransactions(transactions, accountsById, pluggyItemsById, optio
         const txId = String(transaction.id);
 
         return `
-            <tr data-tx-id="${ofEscapeHtml(txId)}" style="cursor:pointer;${transaction.cashflow_ignore ? "opacity:.68" : ""}" title="Clique para editar a natureza/cluster desta transação">
+            <tr data-tx-id="${ofEscapeHtml(txId)}" style="cursor:pointer;${transaction.cashflow_ignore || transaction.cashflow_pending ? "opacity:.68" : ""}" title="Clique para editar a natureza/cluster desta transação">
               <td class="of-select-col"><input type="checkbox" class="of-tx-select" data-tx-id="${ofEscapeHtml(txId)}" ${_ofSelectedTxIds.has(txId) ? "checked" : ""}></td>
               <td>${ofEscapeHtml(ofFormatDate(transaction.date))}</td>
               <td style="text-align:left;font-weight:600">
@@ -3046,7 +3046,9 @@ function ofRenderTransactions(transactions, accountsById, pluggyItemsById, optio
           }
                 ${transaction.cashflow_ignore
             ? `<div style="font-size:11px;color:#f0a93c;font-weight:600;margin-top:4px">${ofEscapeHtml(transaction.cashflow_ignore_reason)}</div>`
-            : ""
+            : transaction.cashflow_pending
+              ? `<div style="font-size:11px;color:#f0a93c;font-weight:600;margin-top:4px">pendente no fluxo</div>`
+              : ""
           }
               </td>
               <td style="text-align:left;font-size:12px">
@@ -3056,11 +3058,13 @@ function ofRenderTransactions(transactions, accountsById, pluggyItemsById, optio
               <td>${ofEscapeHtml(typeLabel)}</td>
               <td>${ofCashflowBadge(transaction)}</td>
               <td>${ofClusterBadge(transaction)}</td>
-              <td class="${ofClassValue(transaction.cashflow_ignore ? amount : effectiveAmount)}" style="font-weight:700">
+              <td class="${ofClassValue(amount)}" style="font-weight:700">
                 ${ofFormatCurrency(amount, currency)}
                 ${transaction.cashflow_ignore
             ? `<div style="font-size:11px;color:var(--muted);font-weight:400">não entra no fluxo</div>`
-            : ""
+            : transaction.cashflow_pending
+              ? `<div style="font-size:11px;color:var(--muted);font-weight:400">fora dos totais até conciliar</div>`
+              : ""
           }
               </td>
             </tr>
@@ -4149,7 +4153,7 @@ function ofGroupTransactionsByMonth(transactions, months, granularity = "month")
   });
 
   for (const transaction of transactions) {
-    if (transaction.cashflow_ignore) continue;
+    if (transaction.cashflow_ignore || transaction.cashflow_pending) continue;
 
     const monthKey = ofGetBucketKeyForDate(transaction.date, granularity);
     if (!monthKey || !grouped.has(monthKey)) continue;
@@ -4184,7 +4188,7 @@ function ofGroupTransactionsByMonthAndNature(transactions, months, granularity =
   });
 
   for (const transaction of transactions) {
-    if (transaction.cashflow_ignore) continue;
+    if (transaction.cashflow_ignore || transaction.cashflow_pending) continue;
 
     const monthKey = ofGetBucketKeyForDate(transaction.date, granularity);
     if (!monthKey || !grouped.has(monthKey)) continue;
@@ -4405,7 +4409,9 @@ function ofRenderEntradasSaidasResumo(transactions) {
   const line = document.getElementById("p1-ytd-line");
   if (!line) return;
 
-  const effective = transactions.filter((transaction) => !transaction.cashflow_ignore);
+  const effective = transactions.filter((transaction) =>
+    !transaction.cashflow_ignore && !transaction.cashflow_pending
+  );
 
   const totals = {
     FCO: 0,
@@ -4423,6 +4429,7 @@ function ofRenderEntradasSaidasResumo(transactions) {
 
   const total = totals.FCO + totals.FCI + totals.FCF;
   const ignoredCount = transactions.filter((transaction) => transaction.cashflow_ignore).length;
+  const pendingCount = transactions.filter((transaction) => transaction.cashflow_pending).length;
   const currency = effective[0]?.currency_code || transactions[0]?.currency_code || "BRL";
 
   line.innerHTML = `
@@ -4435,6 +4442,10 @@ function ofRenderEntradasSaidasResumo(transactions) {
     <em>Líquido: ${ofFormatSignedCurrency(total, currency, true)}</em>
     ${ignoredCount
       ? `&nbsp;·&nbsp;<em>${ignoredCount} ignorada(s)</em>`
+      : ""
+    }
+    ${pendingCount
+      ? `&nbsp;·&nbsp;<em>${pendingCount} pendente(s)</em>`
       : ""
     }
   `;
