@@ -156,30 +156,6 @@ function cvSignedContributions(transactions, amountOf, categoriesById) {
   return _cvConciliation.signedContributions(transactions, amountOf, categoriesById);
 }
 
-function cvBankPeriodFlow(movements, cashIds, from, to) {
-  let entradas = 0;
-  let saidas = 0;
-  let recebimentos = 0;
-  let pagamentos = 0;
-  for (const m of movements) {
-    if (!m.accountId || !cashIds.has(m.accountId) || !cvInRange(m.date, from, to)) continue;
-    const amount = Number(m.amount) || 0;
-    if (amount > 0) {
-      entradas += amount;
-      recebimentos += 1;
-    } else if (amount < 0) {
-      saidas += -amount;
-      pagamentos += 1;
-    }
-  }
-  return {
-    entradas: cvRoundMoney(entradas),
-    saidas: cvRoundMoney(saidas),
-    recebimentos,
-    pagamentos,
-  };
-}
-
 function cvSummarize(transactions, amountOf, categoriesById) {
   if (categoriesById) {
     if (!_cvConciliation) throw new Error("Conciliação não carregada");
@@ -213,15 +189,26 @@ function cvBuildSeries({ transactions, accounts, movements, from, to, granularit
   const balances = cvBalancesAt(accounts, movements, to);
   const cashIds = new Set(balances.keys());
   const byKey = new Map(buckets.map((b) => [b.key, { entradas: 0, saidas: 0, bankNet: 0 }]));
+  const txsByBucket = new Map(buckets.map((b) => [b.key, []]));
 
+  for (const t of transactions) {
+    if (!cvInRange(t.date, from, to)) continue;
+    const key = cvBucketKeyFor(cvTxDate(t.date), granularity);
+    const list = txsByBucket.get(key);
+    if (list) list.push(t);
+  }
+  for (const [key, list] of txsByBucket) {
+    const row = byKey.get(key);
+    if (!row) continue;
+    for (const contribution of cvSignedContributions(list, amountOf, categoriesById)) {
+      if (contribution.amount > 0) row.entradas += contribution.amount;
+      else if (contribution.amount < 0) row.saidas += -contribution.amount;
+    }
+  }
   for (const m of movements) {
     if (!m.accountId || !cashIds.has(m.accountId) || !cvInRange(m.date, from, to)) continue;
     const row = byKey.get(cvBucketKeyFor(cvTxDate(m.date), granularity));
-    if (!row) continue;
-    const amount = Number(m.amount) || 0;
-    row.bankNet += amount;
-    if (amount > 0) row.entradas += amount;
-    else if (amount < 0) row.saidas += -amount;
+    if (row) row.bankNet += Number(m.amount) || 0;
   }
 
   let running = cvSumBalances(balances);
@@ -696,12 +683,10 @@ function cvRenderCards(transactions, categoriesById) {
   if (!el) return;
 
   const { from, to } = cvRange();
-  const cashIds = new Set(
-    (_cvState.accounts || []).filter((account) => account.isCash).map((account) => account.id)
-  );
-  const totals = cvBankPeriodFlow(_cvState.movements, cashIds, from, to);
+  const totals = cvSummarize(transactions, ofEffectiveAmount, categoriesById);
   const inicial = cvRoundMoney(cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, cvAddDays(from, -1))));
   const final = cvRoundMoney(cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, to)));
+  const outros = cvRoundMoney(final - inicial - (totals.entradas - totals.saidas));
 
   const card = (label, value, sub, cls = "") => `
     <div class="kpi cv-card ${cls}">
@@ -717,6 +702,8 @@ function cvRenderCards(transactions, categoriesById) {
       ${card("Entradas", totals.entradas, `${totals.recebimentos} recebimento(s)`, "is-in")}
       <span class="cv-op" aria-hidden="true">−</span>
       ${card("Saídas", totals.saidas, `${totals.pagamentos} pagamento(s)`, "is-out")}
+      <span class="cv-op" aria-hidden="true">+</span>
+      ${card("Transf. e outros", outros, "\u00a0")}
       <span class="cv-op" aria-hidden="true">=</span>
       ${card("Saldo final", final, `Posição em ${ofFormatDate(to)}`, "is-total")}
     </div>
