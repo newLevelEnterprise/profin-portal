@@ -43,10 +43,22 @@ function ofFormatSignedCurrency(value, currencyCode = "BRL", compact = false) {
   return `${sign}${ofFormatCurrency(Math.abs(number), currencyCode, compact)}`;
 }
 
+function ofTxDate(value) {
+  return String(value || "").slice(0, 10);
+}
+
+function ofTxInRange(value, from, to) {
+  const day = ofTxDate(value);
+  if (!day) return false;
+  if (from && day < from) return false;
+  if (to && day > to) return false;
+  return true;
+}
+
 function ofFormatDate(value) {
   if (!value) return "—";
 
-  const [year, month, day] = String(value).split("-");
+  const [year, month, day] = ofTxDate(value).split("-");
 
   if (!year || !month || !day) {
     return String(value);
@@ -158,9 +170,10 @@ function ofParseDateInput(value) {
 }
 
 function ofGetMonthKey(dateString) {
-  if (!dateString) return null;
+  const day = ofTxDate(dateString);
+  if (!day) return null;
 
-  return String(dateString).slice(0, 7);
+  return day.slice(0, 7);
 }
 
 function ofMonthKeysBetween(from, to) {
@@ -311,6 +324,9 @@ function ofApplyQuickRange(range) {
   const bounds = ofQuickRangeBounds(range, ofToDateInputValue(new Date()));
   if (!bounds) return;
   ofSetDateRange(bounds.from, bounds.to);
+  if (typeof window.cvPreparePeriodChange === "function") {
+    window.cvPreparePeriodChange();
+  }
 }
 
 // `new Date("2026-07-01")` parses as UTC midnight, which in UTC-3 lands on
@@ -827,14 +843,17 @@ function ofCountPendingCashflow(transactions) {
 }
 
 function ofRenderCashflowPendingBanner(transactions) {
-  const slot = document.getElementById("ofCashflowPendingSlot");
-  if (!slot) return;
+  const slots = [
+    document.getElementById("ofCashflowPendingSlot"),
+    document.getElementById("cvPendingSlot"),
+  ].filter(Boolean);
+  if (!slots.length) return;
 
-  const existing = document.getElementById("ofCashflowPendingBanner");
   const pending = ofCountPendingCashflow(transactions);
+  const banners = document.querySelectorAll("[data-of-cashflow-pending]");
 
   if (!pending) {
-    existing?.remove();
+    banners.forEach((el) => el.remove());
     return;
   }
 
@@ -842,20 +861,25 @@ function ofRenderCashflowPendingBanner(transactions) {
     `Totais provisórios: ${pending} lançamento(ões) do período ainda sem cashflow. ` +
     `Os lançamentos continuam visíveis; Entradas/Saídas e KPIs só incluem o que já foi conciliado.`;
 
-  if (existing) {
-    existing.querySelector("[data-msg]").textContent = message;
+  if (banners.length) {
+    banners.forEach((el) => {
+      const msg = el.querySelector("[data-msg]");
+      if (msg) msg.textContent = message;
+    });
     return;
   }
 
-  const banner = document.createElement("div");
-  banner.id = "ofCashflowPendingBanner";
-  banner.style.cssText =
-    "display:flex;gap:10px;align-items:flex-start;background:rgba(240,169,60,.10);" +
-    "border:1px solid rgba(240,169,60,.35);border-radius:12px;padding:12px 14px;margin-bottom:14px;" +
-    "font-size:12.5px;line-height:1.55;color:var(--ink2)";
-  banner.innerHTML =
-    `<span style="flex:none;font-size:14px;line-height:1.2">⚠️</span><span data-msg>${ofEscapeHtml(message)}</span>`;
-  slot.appendChild(banner);
+  for (const slot of slots) {
+    const banner = document.createElement("div");
+    banner.dataset.ofCashflowPending = "1";
+    banner.style.cssText =
+      "display:flex;gap:10px;align-items:flex-start;background:rgba(240,169,60,.10);" +
+      "border:1px solid rgba(240,169,60,.35);border-radius:12px;padding:12px 14px;margin-bottom:14px;" +
+      "font-size:12.5px;line-height:1.55;color:var(--ink2)";
+    banner.innerHTML =
+      `<span style="flex:none;font-size:14px;line-height:1.2">⚠️</span><span data-msg>${ofEscapeHtml(message)}</span>`;
+    slot.appendChild(banner);
+  }
 }
 
 function ofEffectiveAmount(transaction) {
@@ -1652,42 +1676,29 @@ function ofStartAutoIncrementalSync(session) {
   }
 }
 
-// The same bank account can arrive as more than one row: a single Pluggy item
-// sometimes reports an account twice, under two ids but with the same
-// institution and number. Left alone those rows are counted as separate
-// accounts ("12 contas" for 10 real ones) and, worse, their balances are
-// summed independently — today the extra copies happen to carry 0,00, so the
-// consolidated balance is right by luck rather than by construction.
-//
-// Two rows are the same account when the institution and the account number
-// match. Among the copies, keep the one carrying an actual balance: an
-// account genuinely at zero loses nothing, and a duplicate whose copy is
-// stale no longer erases the real figure.
+// The same Pluggy account id can arrive twice in one payload. Collapse those
+// rows. Do not collapse different pluggy_account_id values that happen to
+// share institution+number: that hid a second Itaú/Caixa connection (with
+// the full transaction history) while keeping a reconnect with a larger
+// live balance and zero movements, so saldo and entradas/saídas stopped
+// describing the same set of accounts.
 function ofDedupeAccounts(accounts) {
-  const byIdentity = new Map();
+  const byId = new Map();
 
   for (const account of accounts || []) {
-    const number = String(account?.number ?? "").trim();
-    // Without a number there is nothing to match on — keep the row as-is
-    // rather than collapsing unrelated accounts onto an empty key.
-    if (!number) {
-      byIdentity.set(`__sem-numero__${account?.pluggy_account_id ?? Math.random()}`, account);
+    const id = ofGetAccountId(account);
+    if (!id) {
+      byId.set(`__sem-id__${byId.size}`, account);
       continue;
     }
 
-    const identity = `${String(account?.name ?? "").trim().toLowerCase()}|${number}`;
-    const existing = byIdentity.get(identity);
-    if (!existing) {
-      byIdentity.set(identity, account);
-      continue;
-    }
-
-    if (Math.abs(Number(account?.balance || 0)) > Math.abs(Number(existing?.balance || 0))) {
-      byIdentity.set(identity, account);
+    const existing = byId.get(id);
+    if (!existing || Math.abs(Number(account?.balance || 0)) > Math.abs(Number(existing?.balance || 0))) {
+      byId.set(id, account);
     }
   }
 
-  return [...byIdentity.values()];
+  return [...byId.values()];
 }
 
 async function ofFetchAccounts(orgId) {
@@ -1719,7 +1730,8 @@ function ofComputeAccountsAsOf(accounts, transactions, asOfDate) {
 
   const futureNetByAccount = new Map();
   for (const transaction of transactions) {
-    if (!transaction.date || transaction.date <= asOfDate) continue;
+    const txDate = ofTxDate(transaction.date);
+    if (!txDate || txDate <= asOfDate) continue;
     if (!ofIsEffectiveTransaction(transaction)) continue;
     const acctId = ofGetTransactionAccountId(transaction);
     futureNetByAccount.set(acctId, (futureNetByAccount.get(acctId) || 0) + ofEffectiveAmount(transaction));
@@ -3923,7 +3935,7 @@ async function paintOpenFinanceClusterDistribution(session) {
       ofSetChartLoading("c-p0-cluster", false);
       return;
     }
-    const transactions = allTransactions.filter((t) => (!from || t.date >= from) && (!to || t.date <= to));
+    const transactions = allTransactions.filter((t) => ofTxInRange(t.date, from, to));
     // This chart is explicitly scoped to supplier clusters ("por cluster de
     // fornecedor" in its own subtitle), so inflows — which the server leaves
     // tagged cluster_label:"Entrada" rather than guessing a supplier for
@@ -4121,8 +4133,8 @@ async function paintOpenFinanceDashboard(session) {
     // are "YYYY-MM" and need "-01" appended to become the bucket's start date.
     const chartFrom = chartGranularity === "week" ? chartBuckets[0] : `${chartBuckets[0]}-01`;
 
-    const transactions = wideTransactions.filter((t) => (!from || t.date >= from) && (!to || t.date <= to));
-    const chartTransactions = wideTransactions.filter((t) => t.date >= chartFrom && (!to || t.date <= to));
+    const transactions = wideTransactions.filter((t) => ofTxInRange(t.date, from, to));
+    const chartTransactions = wideTransactions.filter((t) => ofTxInRange(t.date, chartFrom, to));
 
     const accountsAsOf = ofComputeAccountsAsOf(accounts, wideTransactions, to);
     const accountsAsOfPeriodStart = from ? ofComputeAccountsAsOf(accounts, wideTransactions, ofDayBefore(from)) : null;
@@ -4472,7 +4484,7 @@ async function paintOpenFinanceEntradasSaidas(session) {
       ofSetChartLoading("c-p1-dfc", false);
       return;
     }
-    const transactions = allTransactions.filter((t) => (!from || t.date >= from) && (!to || t.date <= to));
+    const transactions = allTransactions.filter((t) => ofTxInRange(t.date, from, to));
 
     const monthlyRows = ofGroupTransactionsByMonth(transactions, months, granularity);
     const monthlyNatureRows = ofGroupTransactionsByMonthAndNature(transactions, months, granularity);
@@ -4785,7 +4797,7 @@ async function paintOpenFinanceProjection13Weeks(session) {
     const { accounts, transactions: allTransactions } = await ofGetAllClassifiedTransactions(session);
     if (ofIsStaleRender("paintOpenFinanceProjection13Weeks", myGeneration)) return;
     const historicalTransactions = allTransactions.filter(
-      (t) => t.date >= historyFrom && t.date <= historyTo
+      (t) => ofTxInRange(t.date, historyFrom, historyTo)
     );
     const historicalWeeks = ofProjGroupHistoricalWeeks(historicalTransactions);
     const projectionBase = ofProjAverageWeeklyBase(historicalWeeks);
@@ -5137,10 +5149,10 @@ async function paintOpenFinanceBudgetVsActual(session) {
     if (ofIsStaleRender("paintOpenFinanceBudgetVsActual", myGeneration)) return;
 
     const currentTransactions = allTransactions.filter(
-      (t) => t.date >= ranges.currentFrom && t.date <= ranges.currentTo
+      (t) => ofTxInRange(t.date, ranges.currentFrom, ranges.currentTo)
     );
     const previousTransactions = allTransactions.filter(
-      (t) => t.date >= ranges.previousFrom && t.date <= ranges.previousTo
+      (t) => ofTxInRange(t.date, ranges.previousFrom, ranges.previousTo)
     );
 
     const current = ofSummarizeTransactions(currentTransactions);
@@ -5596,6 +5608,9 @@ function ofSetupDateFilters() {
     // Passed through as the input's own "YYYY-MM-DD" strings, which is what
     // the presets store and what every date comparison in this file expects.
     ofSetDateRange(start, end);
+    if (typeof window.cvPreparePeriodChange === "function") {
+      window.cvPreparePeriodChange();
+    }
     await ofRefreshOpenFinanceActiveTab();
   }
 

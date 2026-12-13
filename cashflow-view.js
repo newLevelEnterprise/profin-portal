@@ -47,6 +47,18 @@ async function cvEnsureConciliation() {
 
 // ── Espelho de src/domain/cashflow-view.js ─────────────────────────────────
 
+function cvTxDate(value) {
+  return String(value || "").slice(0, 10);
+}
+
+function cvInRange(value, from, to) {
+  const day = cvTxDate(value);
+  if (!day) return false;
+  if (from && day < from) return false;
+  if (to && day > to) return false;
+  return true;
+}
+
 function cvToUtc(iso) {
   const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d));
@@ -144,6 +156,30 @@ function cvSignedContributions(transactions, amountOf, categoriesById) {
   return _cvConciliation.signedContributions(transactions, amountOf, categoriesById);
 }
 
+function cvBankPeriodFlow(movements, cashIds, from, to) {
+  let entradas = 0;
+  let saidas = 0;
+  let recebimentos = 0;
+  let pagamentos = 0;
+  for (const m of movements) {
+    if (!m.accountId || !cashIds.has(m.accountId) || !cvInRange(m.date, from, to)) continue;
+    const amount = Number(m.amount) || 0;
+    if (amount > 0) {
+      entradas += amount;
+      recebimentos += 1;
+    } else if (amount < 0) {
+      saidas += -amount;
+      pagamentos += 1;
+    }
+  }
+  return {
+    entradas: cvRoundMoney(entradas),
+    saidas: cvRoundMoney(saidas),
+    recebimentos,
+    pagamentos,
+  };
+}
+
 function cvSummarize(transactions, amountOf, categoriesById) {
   if (categoriesById) {
     if (!_cvConciliation) throw new Error("Conciliação não carregada");
@@ -177,26 +213,15 @@ function cvBuildSeries({ transactions, accounts, movements, from, to, granularit
   const balances = cvBalancesAt(accounts, movements, to);
   const cashIds = new Set(balances.keys());
   const byKey = new Map(buckets.map((b) => [b.key, { entradas: 0, saidas: 0, bankNet: 0 }]));
-  const txsByBucket = new Map(buckets.map((b) => [b.key, []]));
 
-  for (const t of transactions) {
-    if (t.date < from || t.date > to) continue;
-    const key = cvBucketKeyFor(t.date, granularity);
-    const list = txsByBucket.get(key);
-    if (list) list.push(t);
-  }
-  for (const [key, list] of txsByBucket) {
-    const row = byKey.get(key);
-    if (!row) continue;
-    for (const contribution of cvSignedContributions(list, amountOf, categoriesById)) {
-      if (contribution.amount > 0) row.entradas += contribution.amount;
-      else if (contribution.amount < 0) row.saidas += -contribution.amount;
-    }
-  }
   for (const m of movements) {
-    if (!m.accountId || !cashIds.has(m.accountId) || m.date < from || m.date > to) continue;
-    const row = byKey.get(cvBucketKeyFor(m.date, granularity));
-    if (row) row.bankNet += Number(m.amount) || 0;
+    if (!m.accountId || !cashIds.has(m.accountId) || !cvInRange(m.date, from, to)) continue;
+    const row = byKey.get(cvBucketKeyFor(cvTxDate(m.date), granularity));
+    if (!row) continue;
+    const amount = Number(m.amount) || 0;
+    row.bankNet += amount;
+    if (amount > 0) row.entradas += amount;
+    else if (amount < 0) row.saidas += -amount;
   }
 
   let running = cvSumBalances(balances);
@@ -392,7 +417,7 @@ function cvMovements(data) {
   if (!movements) {
     movements = data.transactions.map((t) => ({
       accountId: ofGetTransactionAccountId(t),
-      date: String(t.date || "").slice(0, 10),
+      date: cvTxDate(t.date),
       amount: Number(t.amount || 0),
     }));
     _cvMovementsByData.set(data.transactions, movements);
@@ -528,6 +553,13 @@ function cvToggle(key, toggle) {
 
 // ── Pintura ────────────────────────────────────────────────────────────────
 
+window.cvPreparePeriodChange = function cvPreparePeriodChange() {
+  _cvFocus = null;
+  _cvPeriodKey = null;
+  const cards = document.getElementById("cvCards");
+  if (cards) cards.innerHTML = "";
+};
+
 window.paintCashflowView = async function paintCashflowView(session) {
   const generation = ofNextRenderGeneration("cashflowView");
   const { from, to } = ofGetDateRange();
@@ -542,6 +574,10 @@ window.paintCashflowView = async function paintCashflowView(session) {
   if (periodKey !== _cvPeriodKey) {
     _cvPeriodKey = periodKey;
     _cvFocus = null;
+    const chosen = _cvGranularity;
+    if (chosen && cvBucketsBetween(from, to, chosen).length > 90) {
+      _cvGranularity = null;
+    }
   }
 
   const granularity = _cvGranularity || cvDefaultGranularity(from, to);
@@ -577,7 +613,10 @@ window.paintCashflowView = async function paintCashflowView(session) {
 
   const accounts = cvCashAccounts(data.accounts);
   const movements = cvMovements(data);
-  const periodTx = data.transactions.filter((t) => t.date >= from && t.date <= to);
+  const periodTx = data.transactions.filter((t) => cvInRange(t.date, from, to));
+  if (typeof ofRenderCashflowPendingBanner === "function") {
+    ofRenderCashflowPendingBanner(periodTx);
+  }
   const categoriesById = new Map((_ofClusterCategories || []).map((c) => [c.id, c]));
   const series = cvBuildSeries({
     transactions: periodTx,
@@ -615,7 +654,7 @@ function cvRange() {
 
 function cvTransactionsInRange() {
   const { from, to } = cvRange();
-  return _cvState.periodTx.filter((t) => t.date >= from && t.date <= to);
+  return _cvState.periodTx.filter((t) => cvInRange(t.date, from, to));
 }
 
 function cvSetFocus(bucket) {
@@ -657,10 +696,12 @@ function cvRenderCards(transactions, categoriesById) {
   if (!el) return;
 
   const { from, to } = cvRange();
-  const totals = cvSummarize(transactions, ofEffectiveAmount, categoriesById);
-  const inicial = cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, cvAddDays(from, -1)));
-  const final = cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, to));
-  const outros = final - inicial - (totals.entradas - totals.saidas);
+  const cashIds = new Set(
+    (_cvState.accounts || []).filter((account) => account.isCash).map((account) => account.id)
+  );
+  const totals = cvBankPeriodFlow(_cvState.movements, cashIds, from, to);
+  const inicial = cvRoundMoney(cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, cvAddDays(from, -1))));
+  const final = cvRoundMoney(cvSumBalances(cvBalancesAt(_cvState.accounts, _cvState.movements, to)));
 
   const card = (label, value, sub, cls = "") => `
     <div class="kpi cv-card ${cls}">
@@ -679,13 +720,6 @@ function cvRenderCards(transactions, categoriesById) {
       <span class="cv-op" aria-hidden="true">=</span>
       ${card("Saldo final", final, `Posição em ${ofFormatDate(to)}`, "is-total")}
     </div>
-    ${Math.abs(outros) >= 0.01
-      ? `<div class="cs cv-bridge">
-           Inclui ${cvMoney(outros)} de movimentos que mudam o saldo dos bancos mas não são entrada nem saída:
-           transferências entre contas próprias, pagamento de fatura de cartão e compras no cartão
-           (que contam como saída, mas não saem da conta corrente no dia).
-         </div>`
-      : ""}
   `;
 }
 
